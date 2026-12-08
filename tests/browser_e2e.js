@@ -79,10 +79,12 @@ const check = (c, m) => { if (!c) { console.log('FAIL:', m); process.exitCode = 
 
   // ---- #12 1:1 + DPR ----
   server.send(Buffer.concat([Buffer.from([0])])); // ignored junk
+  if (!(await page.isVisible('#one'))) await page.click('[data-dd=ddView]');
   await page.click('#one');
   const one = await page.evaluate(() => ({ css: document.getElementById('cv').style.width, on: document.getElementById('one').classList.contains('on') }));
   check(one.on && one.css === '640px', `1:1 mode shows exact pixels (css ${one.css})`);
   // video select sends set
+  if (!(await page.isVisible('#vsel'))) await page.click('[data-dd=ddView]');
   inbox.length = 0; await page.selectOption('#vsel', 'jpeg'); await page.waitForTimeout(100);
   check(inbox.some((m) => m.t === 'set' && m.video === 'jpeg'), 'Video selector -> set video=jpeg');
 
@@ -96,6 +98,62 @@ const check = (c, m) => { if (!c) { console.log('FAIL:', m); process.exitCode = 
   await p2.goto('http://localhost:8099/'); await p2.waitForTimeout(1500);
   const hd = await p2.evaluate(() => document.getElementById('cv').style.width);
   check(hd === '1024px', `#12 125% scaling: 1280px frame shown at ${hd} CSS (= 1280 device px, crisp)`);
+
+  // ---- compact toolbar ----
+  const p3 = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  await p3.route('http://localhost:8099/', (r) => r.fulfill({ contentType: 'text/html', body: html }));
+  await p3.routeWebSocket('ws://localhost:8099/ws', (ws) => { ws.onMessage(() => {}); });
+  await p3.goto('http://localhost:8099/'); await p3.waitForTimeout(300);
+  const bar = await p3.evaluate(() => { const b = document.getElementById('bar'); const d = document.getElementById('disc').getBoundingClientRect();
+    return { sw: b.scrollWidth, cw: b.clientWidth, discRight: d.right, vw: innerWidth }; });
+  check(bar.sw <= bar.cw && bar.discRight <= bar.vw, `toolbar fits a 1280px window (content ${bar.sw}px / ${bar.cw}px, Disconnect ends at ${Math.round(bar.discRight)})`);
+  check(!(await p3.isVisible('#vsel')), 'View settings are tucked into a dropdown');
+  await p3.click('[data-dd=ddView]');
+  check(await p3.isVisible('#vsel') && await p3.isVisible('#quality') && await p3.isVisible('#one'), 'View dropdown opens with video/mode/monitor/scale/quality/1:1');
+  await p3.mouse.click(640, 500);
+  check(!(await p3.isVisible('#vsel')), 'clicking the screen closes the dropdown');
+  await p3.click('[data-dd=ddClip]');
+  check(await p3.isVisible('#push') && await p3.isVisible('#autoclip'), 'Clipboard dropdown opens');
+  await p3.click('[data-dd=ddView]');
+  check(!(await p3.isVisible('#push')) && await p3.isVisible('#vsel'), 'opening one dropdown closes the other');
+  await p3.keyboard.press('Escape');
+  check(!(await p3.isVisible('#vsel')), 'Escape closes the dropdown');
+
+  // ---- decoder stall watchdog (fake decoder that holds every frame until flush) ----
+  const p4 = await browser.newPage();
+  await p4.addInitScript(() => {
+    window.__cfgs = []; window.__flushes = 0;
+    window.VideoDecoder = class {
+      constructor(init) { this.o = init.output; this.state = 'unconfigured'; this.held = 0; }
+      static async isConfigSupported() { return { supported: true }; }
+      configure(c) { window.__cfgs.push(c.hardwareAcceleration); this.state = 'configured'; }
+      decode() { this.held++; }
+      flush() { window.__flushes++; const n = this.held; this.held = 0;
+        for (let i = 0; i < n; i++) this.o({ displayWidth: 2, displayHeight: 2, close() {} }); return Promise.resolve(); }
+      close() { this.state = 'closed'; }
+    };
+    window.EncodedVideoChunk = class { constructor(o) { Object.assign(this, o); } };
+    const orig = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (img, ...a) { if (img && img.displayWidth === 2) return; return orig.call(this, img, ...a); };
+  });
+  await p4.route('http://localhost:8099/', (r) => r.fulfill({ contentType: 'text/html', body: html }));
+  const in4 = []; let s4;
+  await p4.routeWebSocket('ws://localhost:8099/ws', (ws) => { s4 = ws; ws.onMessage((m) => in4.push(JSON.parse(m))); });
+  await p4.goto('http://localhost:8099/'); await p4.waitForTimeout(300);
+  const stallOnce = async () => {
+    s4.send(JSON.stringify({ t: 'vcfg', codec: fx.codec, desc: fx.desc, w: 2, h: 2, enc: 'x' }));
+    for (const [key, b64] of fx.frames.slice(0, 3)) s4.send(Buffer.concat([Buffer.from([key]), Buffer.from(b64, 'base64')]));
+    await p4.waitForTimeout(1300);
+  };
+  await stallOnce();
+  check(in4.filter((m) => m.t === 'keyreq').length === 1 && (await p4.evaluate(() => window.__flushes)) === 1, 'stall #1: decoder flushed (held frames shown) + keyframe requested');
+  check(in4.filter((m) => m.t === 'ack').length >= 3, 'flushed frames are acked (host stops waiting)');
+  await stallOnce();
+  check((await p4.evaluate(() => window.__cfgs)).slice(-1)[0] === 'no-preference', 'stall #2 happened on the hardware decoder');
+  await stallOnce();
+  check((await p4.evaluate(() => window.__cfgs)).slice(-1)[0] === 'prefer-software', 'after repeated stalls the decoder is reconfigured as software');
+  await stallOnce();
+  check(in4.some((m) => m.t === 'vfail_client' && /stalling/.test(m.why)), 'still stalling -> client asks host to fall back to JPEG');
 
   check(errors.length === 0, 'no page errors ' + JSON.stringify(errors));
   await browser.close();

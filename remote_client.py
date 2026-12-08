@@ -308,6 +308,15 @@ def update_settings():
     return (cfg.get("github_repo") or GITHUB_REPO), (cfg.get("github_token") or None)
 
 
+def _report(text: str):
+    """Live progress line on the Hosts screen."""
+    try:
+        if window:
+            window.evaluate_js(f"window.rdUpdProgress && rdUpdProgress({json.dumps(text)})")
+    except Exception:
+        pass
+
+
 def install_update(info: dict, token) -> dict:
     """Download, verify, self-test, swap, start the new version and wait for it; roll back on failure."""
     if not FROZEN:
@@ -315,15 +324,26 @@ def install_update(info: dict, token) -> dict:
         return {"ok": False, "error": "Running from source: opened the release page instead."}
     exe = Path(sys.executable)
     new = exe.with_name(exe.stem + ".new" + exe.suffix)
+    last = {"pct": -1}
+
+    def progress(frac):
+        pct = int(frac * 100)
+        if pct // 5 != last["pct"] // 5:
+            last["pct"] = pct
+            _report(f"Downloading v{info['version']}... {pct}%")
     try:
-        download_asset(info, "RemoteClient.exe", new, token)
+        _report("Connecting to GitHub...")
+        download_asset(info, "RemoteClient.exe", new, token, progress=progress)
+        _report("Download verified (SHA-256). Testing the new version...")
         self_test(new, info["version"])
     except (UpdateError, OSError) as e:
         new.unlink(missing_ok=True)
         return {"ok": False, "error": f"Update cancelled, nothing was changed: {e}"}
     backup = None
     try:
+        _report("Installing (keeping a backup)...")
         backup = swap_in(exe, new)
+        _report(f"Starting v{info['version']}...")
         proc = launch(exe, ["--post-update"])
         if wait_ready(DATA, proc, info["version"]):
             threading.Timer(0.3, lambda: os._exit(0)).start()
@@ -332,6 +352,7 @@ def install_update(info: dict, token) -> dict:
             proc.kill()
         except Exception:
             pass
+        _report("The new version didn't start. Rolling back...")
         time.sleep(1)
         swap_back(exe, backup)
         return {"ok": False, "error": "The new version didn't start properly, so it was rolled back."}
@@ -553,6 +574,7 @@ async function add() {
   if (!r.ok) { $('err').textContent = r.error; return; }
   $('name').value = ''; $('url').value = ''; $('err').textContent = ''; render();
 }
+window.rdUpdProgress = (t) => { const m = $('updmsg'); m.className = 'msg'; m.textContent = t; };
 async function checkUpdate() {
   const m = $('updmsg'), b = $('upd'); m.className = 'msg'; m.textContent = 'Checking...'; b.disabled = true;
   const r = await api.check_update(); b.disabled = false;
@@ -561,7 +583,7 @@ async function checkUpdate() {
   m.className = 'msg'; m.innerHTML = `v${esc(r.version)} available. `;
   const go = document.createElement('button'); go.textContent = r.frozen ? 'Update now' : 'Open release page'; m.appendChild(go);
   go.onclick = async () => {
-    go.disabled = true; go.textContent = 'Downloading, verifying, testing...';
+    go.disabled = true; $('upd').disabled = true; rdUpdProgress('Starting update...');
     const res = await api.install_update();
     if (res.ok) { m.className = 'msg ok'; m.textContent = 'Updated, restarting...'; }
     else { m.className = 'msg err'; m.textContent = res.error; }

@@ -65,7 +65,7 @@ class FMP4Parser:
                 if ev:
                     out.append(ev)
             elif typ == b"mdat" and self.inited:
-                sample = box[hdr:]
+                sample = strip_parameter_sets(box[hdr:], self.nal_len)
                 if sample:
                     out.append(("frame", self._is_key(sample), sample))
         return out
@@ -83,7 +83,7 @@ class FMP4Parser:
         self.nal_len = (avcc[4] & 0x03) + 1
         self.inited = True
         codec = "avc1.%02X%02X%02X" % (avcc[1], avcc[2], avcc[3])
-        return ("init", avcc, codec, width, height)
+        return ("init", avcc_no_reorder(avcc), codec, width, height)
 
     def _is_key(self, sample: bytes) -> bool:
         p, n = 0, self.nal_len
@@ -95,6 +95,235 @@ class FMP4Parser:
                 return True
             p += n + ln
         return False
+
+
+# =========================================================================================
+# SPS fix-up: tell decoders frames are never reordered (no B-frames), so they show each frame at once
+# =========================================================================================
+# Without VUI bitstream_restriction, the H.264 spec makes decoders assume max_num_reorder_frames = MaxDpbFrames
+# (up to 16) and hold frames back. With a still screen no new frames arrive to push them out -> a "frozen"
+# picture. x264 always writes the flag; NVENC/AMF/QSV often don't. We add/patch it.
+_HIGH_PROFILES = {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135}
+
+
+def _unescape(b: bytes) -> bytes:
+    return b.replace(b"\x00\x00\x03", b"\x00\x00")
+
+
+def _escape(b: bytes) -> bytes:
+    out, zeros = bytearray(), 0
+    for x in b:
+        if zeros >= 2 and x <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(x)
+        zeros = zeros + 1 if x == 0 else 0
+    return bytes(out)
+
+
+class _BR:
+    def __init__(self, data: bytes):
+        self.d, self.p = data, 0
+
+    def u(self, n: int) -> int:
+        v = 0
+        for _ in range(n):
+            byte = self.d[self.p >> 3]
+            v = (v << 1) | ((byte >> (7 - (self.p & 7))) & 1)
+            self.p += 1
+        return v
+
+    def ue(self) -> int:
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+            if z > 31:
+                raise ValueError("bad exp-golomb")
+        return (1 << z) - 1 + (self.u(z) if z else 0)
+
+    def se(self) -> int:
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+class _BW:
+    def __init__(self):
+        self.bits: list[int] = []
+
+    def u(self, n: int, v: int):
+        self.bits += [(v >> (n - 1 - i)) & 1 for i in range(n)]
+
+    def ue(self, v: int):
+        v += 1
+        n = v.bit_length()
+        self.u(n - 1, 0)
+        self.u(n, v)
+
+    def copy(self, br: _BR, start: int, end: int):
+        save = br.p
+        br.p = start
+        self.bits += [br.u(1) for _ in range(end - start)]
+        br.p = save
+
+    def bytes(self) -> bytes:
+        bits = self.bits + [1]  # rbsp_stop_one_bit
+        bits += [0] * (-len(bits) % 8)
+        return bytes(int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8))
+
+
+def _skip_hrd(br: _BR):
+    cnt = br.ue() + 1
+    br.u(4)
+    br.u(4)
+    for _ in range(cnt):
+        br.ue()
+        br.ue()
+        br.u(1)
+    br.u(20)
+
+
+def sps_reorder_info(sps_nal: bytes) -> dict:
+    """Parse an SPS NAL (with header byte) -> {profile, num_ref, vui, restriction, reorder}."""
+    br = _BR(_unescape(sps_nal[1:]))
+    info = {"profile": br.u(8)}
+    br.u(16)
+    br.ue()
+    if info["profile"] in _HIGH_PROFILES:
+        cf = br.ue()
+        if cf == 3:
+            br.u(1)
+        br.ue()
+        br.ue()
+        br.u(1)
+        if br.u(1):
+            for i in range(12 if cf == 3 else 8):
+                if br.u(1):
+                    last = nxt = 8
+                    for _ in range(16 if i < 6 else 64):
+                        if nxt:
+                            nxt = (last + br.se() + 256) % 256
+                        last = nxt or last
+    br.ue()
+    poc = br.ue()
+    if poc == 0:
+        br.ue()
+    elif poc == 1:
+        br.u(1)
+        br.se()
+        br.se()
+        for _ in range(br.ue()):
+            br.se()
+    info["num_ref"] = br.ue()
+    br.u(1)
+    br.ue()
+    br.ue()
+    if not br.u(1):
+        br.u(1)
+    br.u(1)
+    if br.u(1):
+        for _ in range(4):
+            br.ue()
+    info["vui_pos"] = br.p
+    info["vui"] = bool(br.u(1))
+    info["restriction"], info["reorder"] = False, None
+    if info["vui"]:
+        if br.u(1) and br.u(8) == 255:
+            br.u(32)
+        if br.u(1):
+            br.u(1)
+        if br.u(1):
+            br.u(4)
+            if br.u(1):
+                br.u(24)
+        if br.u(1):
+            br.ue()
+            br.ue()
+        if br.u(1):
+            br.u(32)
+            br.u(32)
+            br.u(1)
+        nal_hrd = br.u(1)
+        if nal_hrd:
+            _skip_hrd(br)
+        vcl_hrd = br.u(1)
+        if vcl_hrd:
+            _skip_hrd(br)
+        if nal_hrd or vcl_hrd:
+            br.u(1)
+        br.u(1)
+        info["restriction_pos"] = br.p
+        if br.u(1):
+            info["restriction"] = True
+            br.u(1)
+            br.ue()
+            br.ue()
+            br.ue()
+            br.ue()
+            info["reorder"] = br.ue()
+            info["max_dec_buf"] = br.ue()
+    info["_br"] = br
+    return info
+
+
+def sps_no_reorder(sps_nal: bytes) -> bytes:
+    """Return the SPS with VUI bitstream_restriction saying max_num_reorder_frames = 0.
+    Unchanged if it already says so; unchanged (safe) if anything can't be parsed."""
+    try:
+        info = sps_reorder_info(sps_nal)
+    except (IndexError, ValueError):
+        return sps_nal
+    if info["restriction"] and info["reorder"] == 0:
+        return sps_nal
+    br, w = info["_br"], _BW()
+    dec_buf = max(1, info["num_ref"])
+    if not info["vui"]:
+        w.copy(br, 0, info["vui_pos"])
+        w.u(1, 1)          # vui_parameters_present_flag
+        w.u(8, 0)          # aspect, overscan, video_signal, chroma_loc, timing, nal_hrd, vcl_hrd, pic_struct = 0
+    else:
+        w.copy(br, 0, info["restriction_pos"])
+    w.u(1, 1)              # bitstream_restriction_flag
+    w.u(1, 1)              # motion_vectors_over_pic_boundaries_flag
+    w.ue(2)                # max_bytes_per_pic_denom
+    w.ue(1)                # max_bits_per_mb_denom
+    w.ue(16)               # log2_max_mv_length_horizontal
+    w.ue(16)               # log2_max_mv_length_vertical
+    w.ue(0)                # max_num_reorder_frames  <- the point of all this
+    w.ue(dec_buf)          # max_dec_frame_buffering (>= max_num_ref_frames)
+    return sps_nal[:1] + _escape(w.bytes())
+
+
+def avcc_no_reorder(avcc: bytes) -> bytes:
+    """Patch every SPS inside an avcC (AVCDecoderConfigurationRecord)."""
+    try:
+        out = bytearray(avcc[:5])
+        p = 5
+        n = avcc[p] & 0x1F
+        out.append(avcc[p])
+        p += 1
+        for _ in range(n):
+            ln = struct.unpack(">H", avcc[p:p + 2])[0]
+            sps = sps_no_reorder(avcc[p + 2:p + 2 + ln])
+            out += struct.pack(">H", len(sps)) + sps
+            p += 2 + ln
+        out += avcc[p:]  # PPS and any extension bytes unchanged
+        return bytes(out)
+    except (IndexError, struct.error):
+        return avcc
+
+
+def strip_parameter_sets(sample: bytes, nal_len: int) -> bytes:
+    """Remove in-band SPS/PPS (types 7/8): the decoder already has the patched ones from avcC."""
+    out, p = bytearray(), 0
+    while p + nal_len <= len(sample):
+        ln = int.from_bytes(sample[p:p + nal_len], "big")
+        if ln <= 0 or p + nal_len + ln > len(sample):
+            return sample
+        t = sample[p + nal_len] & 0x1F
+        if t not in (7, 8):
+            out += sample[p:p + nal_len + ln]
+        p += nal_len + ln
+    return bytes(out)
 
 
 # =========================================================================================

@@ -9,7 +9,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
   picks the PC by its Tailscale name                finds its own Tailscale IP
 ```
 
-> **Current version: v1.3.0**: hardware H.264 video (GPU capture + encode), a Keys shortcut menu, pin-sharp text with a 1:1 mode, and automated tests.
+> **Current version: v1.3.1**: hardware H.264 video, a compact toolbar with dropdown menus, an update progress window, and a fix for a frozen picture on some GPUs.
 
 ---
 
@@ -114,16 +114,14 @@ This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `di
 
 | Control | What it does |
 |---|---|
-| **Mode** | Eco ≈ 3 fps · Auto (Eco until you use input, then fast for 8 s) · Normal. With H.264, Auto and Normal run at up to 30 fps, and an unchanged screen costs nothing |
-| **Video** | **H.264** (hardware, default) or **JPEG**. The status on the right shows what's active, e.g. `H.264 nvenc` |
-| **Scale / Q** | JPEG only: 50 / 75 / 100 % resolution. **Q** is JPEG quality, or the H.264 bitrate (about 1.5 to 20 Mbit/s peak) |
-| **Monitor / 1:1** | Which screen to view · **1:1** shows exact pixels (sharpest, scrolls if bigger than the window) |
-| **Keys...** | Lock PC, Task Manager, Start, Show desktop, Task view, Alt+Tab, Alt+F4, Explorer, Run, Settings, Snipping Tool, Ctrl+Esc, Print Screen |
 | **Control / View only** | Turn input off to watch without misclicks |
-| **Capture keys** | Same as clicking the screen: Win, Alt+Tab etc. go to the PC. The blue **Keys captured** badge shows while it's on. **Left Ctrl + Left Alt** (or clicking the badge) releases it |
-| **Clip → / ← Clip / Auto clip** | Clipboard to the PC / back / automatic with Ctrl+V and Ctrl+C |
-| **Fullscreen / ▲ / Disconnect** | Disconnect offers Reconnect, Log out, or back to **Hosts** |
+| **Capture keys** | Same as clicking the screen: Win, Alt+Tab etc. go to the PC. The blue **Captured** badge shows while it's on. **Left Ctrl + Left Alt** (or clicking the badge) releases it |
+| **Keys ▾** | Lock PC, Task Manager, Start, Show desktop, Task view, Alt+Tab, Alt+F4, Explorer, Run, Settings, Snipping Tool, Ctrl+Esc, Print Screen |
+| **View ▾** | **Video** H.264 (default) / JPEG · **Mode** Eco ≈ 3 fps / Auto (fast for 8 s after input) / Normal · **Monitor** · **Scale** (JPEG only) · **Quality** (JPEG quality or H.264 bitrate, about 1.5 to 20 Mbit/s) · **1:1 pixels** · **Fullscreen** · **Hide bar** (hover the top-right corner to bring it back) |
+| **Clipboard ▾** | Send your clipboard to the PC · Get the PC's clipboard · **Auto clip** (Ctrl+V pushes, Ctrl+C pulls; app or Edge launcher) |
+| **Disconnect** | Ends the session, then Reconnect, Log out, or back to **Hosts** |
 
+The status on the right shows live **fps**, **KB/s** and the video path (e.g. `H.264 nvenc`). On narrow windows the badges shrink to icons.
 An amber **Local user active** badge means someone is using the PC itself, so your input is paused.
 
 > Ctrl+Alt+Del can't be captured or sent (Windows reserves it), so **Keys → Lock PC** and **Task Manager** cover the usual reasons for it. AltGr (right Alt) does **not** release capture, so UK/EU characters still work.
@@ -132,7 +130,7 @@ An amber **Local user active** badge means someone is using the PC itself, so yo
 
 ## ⬆️ Updates
 
-**Tray → Check for updates...** on the host, or **Check for updates** on the client's Hosts screen. The host also checks quietly at startup and notifies you.
+**Tray → Check for updates...** on the host, or **Check for updates** on the client's Hosts screen. The host also checks quietly at startup and notifies you. While it updates, the host shows a small progress window (download %, verify, test, install, start), and the client shows the same steps on its Hosts screen.
 
 Installing an update goes like this:
 1. It downloads the new exe from the latest GitHub release.
@@ -218,6 +216,7 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 | Video says **JPEG (No hardware H.264 encoder worked)** | Update your GPU driver. Check the log for each encoder's error. Older GPUs (pre-2014) may lack H.264 encode |
 | Status shows **JPEG** in a browser | Expected: browsers only allow H.264 decoding on HTTPS or localhost. Use RemoteClient.exe or the Edge launcher |
 | H.264 shows the wrong monitor | Set `ddagrab_output_map` in the config (see above) |
+| Picture stuck while input still works (H.264) | Fixed in v1.3.1: the host now tells the decoder not to hold frames back, and the client un-sticks itself if it ever happens (flush, then software decoding, then JPEG). **Update the host**: the page and the fix come from it |
 | Picture freezes for a moment, then jumps | The link or decoder fell behind, so the host skipped to the next keyframe (≤ 2 s). Lower **Q** or use Eco |
 | "Tailscale: not detected" in the tray | Tailscale isn't running or signed in on the PC. The host still works, but can't name devices |
 | **Find on Tailscale** is greyed out | The Tailscale CLI wasn't found on the laptop. Install Tailscale, or add the host manually |

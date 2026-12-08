@@ -161,3 +161,41 @@ def test_localhost_proxy():
     s = socket.create_connection(("127.0.0.1", p.port))
     s.settimeout(8)
     assert s.recv(10) == b"", "unreachable target -> closed cleanly"
+
+
+def _client_update(monkeypatch, tmp_path, ready):
+    exe = tmp_path / "RemoteClient.exe"
+    exe.write_text("OLD")
+    monkeypatch.setattr(CL, "FROZEN", True)
+    monkeypatch.setattr(CL.sys, "executable", str(exe))
+    w = Win()
+    monkeypatch.setattr(CL, "window", w)
+    info = {"version": "9.9.9", "url": "u", "assets": {"RemoteClient.exe": {"api": "x", "size": 10, "digest": "sha256:0"}}}
+
+    def dl(info, name, dest, token, progress=None):
+        for f in (0.1, 0.5, 1.0):
+            progress(f)
+        dest.write_text("NEW")
+    monkeypatch.setattr(CL, "download_asset", dl)
+    monkeypatch.setattr(CL, "self_test", lambda n, v: None)
+    killed = []
+    monkeypatch.setattr(CL, "launch", lambda e, a: SimpleNamespace(pid=1, kill=lambda: killed.append(1)))
+    monkeypatch.setattr(CL, "wait_ready", lambda d, p, v: ready)
+    monkeypatch.setattr(CL.threading, "Timer", lambda t, f: SimpleNamespace(start=lambda: None))
+    res = CL.install_update(info, None)
+    shown = [js for kind, js in w.log if kind == "js"]
+    return exe, res, shown, killed
+
+
+def test_client_update_progress_and_success(monkeypatch, tmp_path):
+    exe, res, shown, _ = _client_update(monkeypatch, tmp_path, ready=True)
+    assert res == {"ok": True} and exe.read_text() == "NEW"
+    joined = " ".join(shown)
+    for stage in ("Downloading v9.9.9... 10%", "100%", "Download verified", "Installing", "Starting v9.9.9"):
+        assert stage in joined, stage
+
+
+def test_client_update_rolls_back(monkeypatch, tmp_path):
+    exe, res, shown, killed = _client_update(monkeypatch, tmp_path, ready=False)
+    assert not res["ok"] and "rolled back" in res["error"] and exe.read_text() == "OLD" and killed
+    assert any("Rolling back" in s for s in shown)

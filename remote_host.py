@@ -466,6 +466,7 @@ class Session:
         self.video: VideoStream | None = None
         self.video_task: asyncio.Task | None = None
         self.v_drop = False
+        self.last_keyreq = 0.0
 
     # --- helpers ----------------------------------------------------------------------
     def fps(self) -> float:
@@ -666,6 +667,12 @@ class Session:
             await self.send_video_status()
         elif t == "action":
             await self.do_action(str(msg.get("a", "")))
+        elif t == "keyreq":
+            # client's decoder stalled and was flushed: restart the stream so it starts on a fresh keyframe
+            if self.video and time.monotonic() - self.last_keyreq > 1.0:
+                self.last_keyreq = time.monotonic()
+                log.info("Keyframe requested by %s (decoder stall)", self.name)
+                await self.video_restart()
         elif t == "vfail_client":
             if self.video:
                 await self.video_stop()
@@ -1204,6 +1211,87 @@ def run_console(args) -> int:
 # =========================================================================================
 # Tray mode (default for RemoteHost.exe)
 # =========================================================================================
+class UpdateProgress:
+    """Small always-on-top window that shows what the updater is doing.
+    Runs its own tkinter thread (pystray owns the main thread). If tkinter isn't available it does nothing
+    and the updater falls back to tray notifications."""
+
+    def __init__(self, title: str):
+        import queue
+        self.q: "queue.Queue" = queue.Queue()
+        self.ok = False
+        self._ready = threading.Event()
+        threading.Thread(target=self._run, args=(title,), daemon=True, name="update-ui").start()
+        self._ready.wait(3)
+
+    def _run(self, title: str):
+        import queue
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            root = tk.Tk()
+            root.title("Remote Host update")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+            root.protocol("WM_DELETE_WINDOW", lambda: None)  # don't let it be closed half-way
+            frm = ttk.Frame(root, padding=18)
+            frm.pack(fill="both", expand=True)
+            ttk.Label(frm, text=title, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+            label = ttk.Label(frm, text="Starting...", width=52)
+            label.pack(anchor="w", pady=(10, 8))
+            bar = ttk.Progressbar(frm, length=380, mode="determinate", maximum=100)
+            bar.pack(fill="x")
+            ttk.Label(frm, text="The viewer is disconnected for a few seconds. If anything fails, the old version "
+                                "comes back automatically.", wraplength=380, foreground="#666").pack(anchor="w", pady=(10, 0))
+            root.update_idletasks()
+            w, h = root.winfo_width(), root.winfo_height()
+            root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
+            state = {"spin": False}
+
+            def poll():
+                try:
+                    while True:
+                        cmd = self.q.get_nowait()
+                        if cmd[0] == "close":
+                            root.destroy()
+                            return
+                        text, pct = cmd[1], cmd[2]
+                        label.config(text=text)
+                        if pct is None and not state["spin"]:
+                            bar.config(mode="indeterminate")
+                            bar.start(12)
+                            state["spin"] = True
+                        elif pct is not None:
+                            if state["spin"]:
+                                bar.stop()
+                                bar.config(mode="determinate")
+                                state["spin"] = False
+                            bar["value"] = pct
+                except queue.Empty:
+                    pass
+                root.after(80, poll)
+
+            self.ok = True
+            self._ready.set()
+            poll()
+            root.mainloop()
+        except Exception as e:  # no tkinter / no display: silently fall back to notifications
+            log.debug("update window unavailable: %s", e)
+            self.ok = False
+            self._ready.set()
+
+    def set(self, text: str, pct: float | None = None):
+        log.info("Update: %s", text)
+        if self.ok:
+            self.q.put(("set", text, pct))
+
+    def close(self, delay: float = 0):
+        if self.ok:
+            if delay:
+                time.sleep(delay)
+            self.q.put(("close",))
+
+
 def ask_yes_no(text: str) -> bool:
     if not IS_WIN:
         return False
@@ -1401,29 +1489,49 @@ def run_tray(args) -> int:
         new = exe.with_name(exe.stem + ".new" + exe.suffix)
         busy["update"] = True
         refresh()
-        try:
+        ui = UpdateProgress(f"Updating Remote Host  v{__version__}  \u2192  v{info['version']}")
+        if not ui.ok:
             notify(f"Downloading v{info['version']}...")
-            download_asset(info, "RemoteHost.exe", new, token)
+        last = {"pct": -1}
+
+        def progress(frac):
+            pct = int(frac * 100)
+            if pct != last["pct"]:
+                last["pct"] = pct
+                size = info["assets"].get("RemoteHost.exe", {}).get("size", 0)
+                ui.set(f"Downloading... {pct}%  ({frac * size / 1e6:.0f} / {size / 1e6:.0f} MB)", pct * 0.6)
+        try:
+            ui.set("Connecting to GitHub...", 0)
+            download_asset(info, "RemoteHost.exe", new, token, progress=progress)
+            ui.set("Download verified (SHA-256 matches). Testing the new version...", None)
             self_test(new, info["version"])
         except (UpdateError, OSError) as e:
             new.unlink(missing_ok=True)
             busy["update"] = False
             refresh()
             log.warning("update aborted before install: %s", e)
+            ui.set(f"Cancelled, nothing was changed: {e}", 0)
+            ui.close(delay=2.5)
             message_box(f"Update cancelled, nothing was changed:\n\n{e}", error=True)
             return
         log.info("Installing v%s", info["version"])
+        ui.set("New version passed its self-test. Stopping the server...", 70)
         stop_server()
         release_instance()
         backup = None
         try:
+            ui.set("Installing (keeping a backup of the current version)...", 80)
             backup = swap_in(exe, new)
+            ui.set(f"Starting v{info['version']} and waiting for it to report ready...", None)
             proc = launch(exe, ["--post-update"])
             if wait_ready(DATA_DIR, proc, info["version"]):
                 log.info("Update to v%s succeeded; exiting old version", info["version"])
+                ui.set(f"Updated to v{info['version']}. Done!", 100)
+                ui.close(delay=1.2)
                 busy["done"] = True
                 icon.stop()
                 return
+            ui.set("The new version didn't start properly. Rolling back...", None)
             log.warning("New version didn't report ready; rolling back")
             try:
                 proc.kill()
@@ -1445,6 +1553,8 @@ def run_tray(args) -> int:
         ok = start_server()
         busy["update"] = False
         refresh()
+        ui.set(f"Rolled back to v{__version__}." + ("" if ok else " (server didn't restart)"), 0)
+        ui.close(delay=2.0)
         message_box(f"Update failed and was rolled back to v{__version__}.\n\n{err}"
                     + ("" if ok else f"\n\n[!] The server couldn't restart. Quit and reopen Remote Host."), error=True)
 
@@ -1606,7 +1716,21 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #bar label{color:#8b8f98;display:flex;align-items:center;gap:4px}
 #bar input[type=range]{width:80px;padding:0}
 .sep{width:1px;height:18px;background:#30333a}
-#stat{margin-left:auto;color:#7d828c;font-variant-numeric:tabular-nums}
+#stat{margin-left:auto;color:#7d828c;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#bar .host{max-width:180px;overflow:hidden;text-overflow:ellipsis}
+#bar #keys{width:78px}
+.dd{position:relative}
+.ddp{display:none;position:absolute;top:30px;left:0;z-index:30;min-width:260px;flex-direction:column;gap:9px;padding:12px;
+  background:#17191e;border:1px solid #30333a;border-radius:8px;box-shadow:0 8px 24px #000a}
+.ddp.open{display:flex}
+#bar .ddp label{justify-content:space-between;color:#aab0ba}
+#bar .ddp select{min-width:120px}
+.ddp .q{display:flex;align-items:center;gap:6px}#bar .ddp input[type=range]{width:110px}
+.ddp .row3{display:flex;gap:6px}.ddp .row3 button{flex:1}
+#ddClip button{text-align:left;height:28px}
+#bar button.ddb.open{background:#2c3038;border-color:#4a4f59}
+@media (max-width:1000px){.badge .bt{display:none}}
+@media (max-width:820px){#stat{display:none}}
 #dot{width:8px;height:8px;border-radius:50%;background:#c33;display:inline-block;margin-right:4px}
 #wrap{position:absolute;top:var(--bar);left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center}
 #wrap.full{top:0}
@@ -1631,21 +1755,12 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#2b2e35;padding:6px 12px;border-radius:6px;opacity:0;transition:opacity .2s;pointer-events:none}
 </style></head><body>
 <div id="bar">
-  <span><span id="dot"></span><b id="hostname">-</b></span>
-  <div class="sep"></div>
-  <label>Mode <select id="mode" title="Eco ~3fps / Auto: Eco until you touch input / Normal ~25fps">
-    <option value="eco">Eco</option><option value="auto">Auto</option><option value="normal">Normal</option></select></label>
-  <label>Video <select id="vsel" title="H.264: GPU-encoded, smooth and sharp (needs FFmpeg on the PC + the app or Edge launcher). JPEG: works everywhere">
-    <option value="auto">H.264</option><option value="jpeg">JPEG</option></select></label>
-  <label>Scale <select id="scale" title="JPEG only. Use 100% for the sharpest text"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
-  <label>Q <input id="quality" type="range" min="30" max="95" step="5"><span id="qv"></span></label>
-  <label>Monitor <select id="monitor"></select></label>
-  <button id="one" title="Exact 1:1 pixels: sharpest possible text (scrolls if the screen is bigger than this window)">1:1</button>
+  <span class="host"><span id="dot"></span><b id="hostname">-</b></span>
   <div class="sep"></div>
   <button id="ctl" title="Toggle input control (view-only when off)">Control</button>
   <button id="cap" title="Send ALL keys (Win, Alt+Tab, Ctrl+Esc...) to the remote PC. Release with Left Ctrl + Left Alt" style="display:none">Capture keys</button>
   <select id="keys" title="Send a shortcut to the remote PC">
-    <option value="">Keys...</option>
+    <option value="">Keys &#9662;</option>
     <option value="lock">Lock PC (Win+L)</option>
     <option value="taskmgr">Task Manager</option>
     <option value="start">Start menu (Win)</option>
@@ -1660,18 +1775,31 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
     <option value="ctrlesc">Ctrl+Esc</option>
     <option value="prtsc">Print Screen</option>
   </select>
-  <div class="sep"></div>
-  <button id="push" title="Laptop clipboard -> desktop">Clip &#8594;</button>
-  <button id="pull" title="Desktop clipboard -> laptop">&#8592; Clip</button>
-  <button id="autoclip" title="Auto: Ctrl+V pushes your clipboard first; Ctrl+C pulls it back">Auto clip</button>
-  <div class="sep"></div>
-  <button id="fs" title="Fullscreen (toolbar hides; hover top-right to restore)">Fullscreen</button>
-  <button id="hide" title="Hide toolbar">&#9650;</button>
-  <div class="sep"></div>
-  <button id="disc" class="danger" title="End the session (host stops capturing)">Disconnect</button>
-  <span id="capBadge" class="badge" title="Click or press Left Ctrl + Left Alt to release">&#9000; Keys captured &middot; L-Ctrl+L-Alt releases</span>
-  <span id="localBadge" class="badge" title="Someone is using the PC's own mouse/keyboard">&#9995; Local user active: your input is paused</span>
+  <div class="dd"><button class="ddb" data-dd="ddView">View &#9662;</button>
+    <div class="ddp" id="ddView">
+      <label>Video <select id="vsel" title="H.264: GPU-encoded, smooth and sharp (needs FFmpeg on the PC + the app or Edge launcher). JPEG: works everywhere">
+        <option value="auto">H.264</option><option value="jpeg">JPEG</option></select></label>
+      <label>Mode <select id="mode" title="Eco ~3fps / Auto: Eco until you touch input / Normal">
+        <option value="eco">Eco</option><option value="auto">Auto</option><option value="normal">Normal</option></select></label>
+      <label>Monitor <select id="monitor"></select></label>
+      <label>Scale <select id="scale" title="JPEG only. Use 100% for the sharpest text"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
+      <label>Quality <span class="q"><input id="quality" type="range" min="30" max="95" step="5"><span id="qv"></span></span></label>
+      <div class="row3">
+        <button id="one" title="Exact 1:1 pixels: sharpest possible text (scrolls if the screen is bigger than this window)">1:1 pixels</button>
+        <button id="fs" title="Fullscreen (toolbar hides; hover top-right to restore)">Fullscreen</button>
+        <button id="hide" title="Hide toolbar (hover top-right to bring it back)">Hide bar</button>
+      </div>
+    </div></div>
+  <div class="dd"><button class="ddb" data-dd="ddClip">Clipboard &#9662;</button>
+    <div class="ddp" id="ddClip">
+      <button id="push" title="This device's clipboard -> remote PC">Send my clipboard to the PC &#8594;</button>
+      <button id="pull" title="Remote PC's clipboard -> this device">&#8592; Get the PC's clipboard</button>
+      <button id="autoclip" title="Auto: Ctrl+V pushes your clipboard first; Ctrl+C pulls it back">Auto clip (Ctrl+V / Ctrl+C)</button>
+    </div></div>
+  <span id="capBadge" class="badge" title="Keys captured. Click or press Left Ctrl + Left Alt to release">&#9000;<span class="bt"> Captured &middot; L-Ctrl+L-Alt</span></span>
+  <span id="localBadge" class="badge" title="Someone is using the PC's own mouse/keyboard, so your input is paused">&#9995;<span class="bt"> Local user active</span></span>
   <span id="stat">connecting...</span>
+  <button id="disc" class="danger" title="End the session (host stops capturing)">Disconnect</button>
 </div>
 <button id="show" title="Show toolbar">&#9660;</button>
 <div id="wrap"><div id="stage"><canvas id="cv" tabindex="0"></canvas><canvas id="ov"></canvas></div><div id="msg"></div></div>
@@ -1685,7 +1813,8 @@ const cv = $('cv'), ctx = cv.getContext('2d', {alpha: false});
 const S = { ws: null, mon: null, frame: null, cursor: null, control: true, autoclip: true, captured: false,
   connected: false, retry: 0, noReconnect: false, frames: 0, bytes: 0, lastStat: performance.now(),
   pendingMove: null, overCanvas: false, wheelX: 0, wheelY: 0, chain: Promise.resolve(), decode: Promise.resolve(),
-  dec: null, vts: 0, needKey: true, vlabel: 'JPEG', oneToOne: false, dpr: window.devicePixelRatio || 1 };
+  dec: null, vts: 0, needKey: true, vlabel: 'JPEG', oneToOne: false, dpr: window.devicePixelRatio || 1,
+  vin: 0, vout: 0, lastIn: 0, lastOut: 0, stalls: [], hwPref: 'no-preference', lastCfg: null };
 
 // ---------- local clipboard abstraction (pywebview app > secure-context API > manual panel) ----------
 const hasPyApi = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.get_clipboard);
@@ -1782,15 +1911,17 @@ function setFrameSize(w, h) { if (cv.width !== w || cv.height !== h) { cv.width 
 function closeDecoder() { try { if (S.dec && S.dec.state !== 'closed') S.dec.close(); } catch (e) {} S.dec = null; }
 function configureDecoder(m) {
   closeDecoder();
+  S.lastCfg = m; S.vin = S.vout = 0;
   const desc = Uint8Array.from(atob(m.desc), (c) => c.charCodeAt(0));
   S.dec = new VideoDecoder({
     output: onVideoFrame,
     error: (e) => { S.needKey = true; rawSend({t: 'vfail_client', why: String(e && e.message || e)}); },
   });
-  S.dec.configure({codec: m.codec, description: desc, optimizeForLatency: true, hardwareAcceleration: 'no-preference'});
+  S.dec.configure({codec: m.codec, description: desc, optimizeForLatency: true, hardwareAcceleration: S.hwPref});
   S.vts = 0; S.needKey = true;
 }
 function onVideoFrame(frame) {
+  S.vout++; S.lastOut = performance.now();
   try { setFrameSize(frame.displayWidth, frame.displayHeight); ctx.drawImage(frame, 0, 0); S.frames++; }
   finally { frame.close(); rawSend({t: 'ack'}); }
 }
@@ -1813,10 +1944,26 @@ function onFrame(blob) {
     const key = buf[0] === 1;
     if (!S.dec || S.dec.state !== 'configured' || (S.needKey && !key)) { rawSend({t: 'ack'}); return; }
     S.needKey = false;
-    try { S.dec.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: (S.vts += 1000), data: buf.subarray(1)})); }
+    try { S.dec.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: (S.vts += 1000), data: buf.subarray(1)})); S.vin++; S.lastIn = performance.now(); }
     catch (e) { S.needKey = true; rawSend({t: 'ack'}); }
   });
 }
+// Watchdog: frames went into the decoder but nothing came out (a decoder holding frames back looks like a
+// frozen screen). Flush shows the held frames now; the host then restarts on a fresh keyframe. Repeated stalls
+// -> software decoder; still stalling -> JPEG.
+function decoderStalled() {
+  const now = performance.now();
+  S.stalls = S.stalls.filter((t) => now - t < 30000); S.stalls.push(now);
+  const dec = S.dec; S.needKey = true; S.vin = S.vout;
+  try { if (dec && dec.state === 'configured') dec.flush().catch(() => {}); } catch (e) {}
+  if (S.stalls.length >= 4) { rawSend({t: 'vfail_client', why: 'decoder keeps stalling'}); return; }
+  if (S.stalls.length >= 2 && S.hwPref !== 'prefer-software') { S.hwPref = 'prefer-software'; toast('Video decoder stalled: switching to software decoding'); }
+  rawSend({t: 'keyreq'});
+}
+setInterval(() => {
+  const now = performance.now();
+  if (S.dec && S.dec.state === 'configured' && S.vin > S.vout && now - S.lastIn > 700 && now - S.lastOut > 700) decoderStalled();
+}, 250);
 function drawCursor() {
   octx.clearRect(0, 0, ov.width, ov.height);
   // remote cursor marker (only when your own pointer isn't over the screen)
@@ -1906,6 +2053,7 @@ function keyUp(code, ctrl) {
   if (S.autoclip && (code === 'KeyC' || code === 'KeyX') && ctrl && hasLocalWrite()) setTimeout(() => send({t: 'clip_get', auto: true}), 400);
 }
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'Escape' && document.querySelector('.ddp.open')) { e.preventDefault(); closeMenus(); cv.focus(); return; }
   if (!S.control || !S.connected || isUi(e.target)) return;
   e.preventDefault(); e.stopPropagation();
   if (e.code) keyDown(e.code, e.ctrlKey, e.repeat);
@@ -1952,6 +2100,19 @@ $('quality').onchange = (e) => { send({t: 'set', quality: parseInt(e.target.valu
 $('monitor').onchange = (e) => { send({t: 'set', monitor: parseInt(e.target.value)}); cv.focus(); };
 function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); if (!on) { releaseAll(); setCapture(false); } }
 $('cap').onclick = () => { setCapture(!S.captured); cv.focus(); };
+// ---- dropdown menus ----
+function closeMenus() { document.querySelectorAll('.ddp.open').forEach((p) => p.classList.remove('open'));
+  document.querySelectorAll('.ddb.open').forEach((b) => b.classList.remove('open')); }
+document.querySelectorAll('.ddb').forEach((b) => {
+  b.onclick = (e) => {
+    e.stopPropagation();
+    const p = $(b.dataset.dd), was = p.classList.contains('open');
+    closeMenus();
+    if (!was) { p.classList.add('open'); b.classList.add('open'); }
+  };
+});
+document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.dd')) closeMenus(); }, true);
+['fs', 'hide', 'push', 'pull'].forEach((id) => $(id).addEventListener('click', () => setTimeout(closeMenus, 0)));
 $('vsel').onchange = (e) => { send({t: 'set', video: e.target.value}); cv.focus(); };
 $('one').onclick = () => { S.oneToOne = !S.oneToOne; $('one').classList.toggle('on', S.oneToOne); fit(); cv.focus(); };
 const COMBOS = {

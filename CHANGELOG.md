@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.1
+**Fixed**
+- **Frozen picture with H.264** (input still worked). GPU encoders like NVENC write stream headers without the "frames are never reordered" flag, so decoders that follow the H.264 spec hold several frames back, and a still screen never pushes them out. The host now rewrites the header (VUI `max_num_reorder_frames = 0`) and drops in-band copies. Decoding is bit-identical.
+- **Safety net:** if the client's decoder ever holds frames back anyway, it flushes them, asks the host for a fresh keyframe, switches to software decoding if it happens again, and falls back to JPEG as a last resort.
+
+**New**
+- **Compact toolbar:** Control, Capture keys and Keys stay on the bar. Video and display settings move into **View ▾**, clipboard tools into **Clipboard ▾**. It fits a 900px-wide window even with every badge showing.
+- **Update progress window on the host:** download %, SHA-256 verified, self-test, install, start, done (or rolled back). The client's update shows the same steps on the Hosts screen.
+
+**Tests:** 59 (new: header fix on real High-profile streams, decoder-stall watchdog in Chrome, toolbar layout, full host and client update flows including rollback).
+
 ## v1.3.0
 **New**
 - **Hardware H.264 video.** FFmpeg's `ddagrab` captures the screen on the GPU and NVENC, AMF or Quick Sync encodes it (the first that works is picked at startup). It's streamed as fragmented MP4 and decoded with WebCodecs in the client: smooth 30 fps, sharp text, and almost no CPU on the PC. A still screen sends nothing. Falls back to JPEG automatically if FFmpeg is missing, the GPU can't encode, or the stream fails mid-session.
