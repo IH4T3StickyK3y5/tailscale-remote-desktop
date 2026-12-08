@@ -270,11 +270,13 @@ class UpdateError(Exception):
 
 
 def parse_version(v: str) -> tuple:
-    v = (v or "").strip().lstrip("vV").split("-")[0]
+    """'v1.2.0', '1.2.0', 'v.1.2.0', 'V1.2' -> (1, 2, 0). Anything unparseable -> (0,)."""
+    v = (v or "").strip().lstrip("vV").lstrip(".").split("-")[0].split("+")[0]
     try:
-        return tuple(int(p) for p in v.split("."))
+        parts = tuple(int(p) for p in v.split(".") if p != "")
     except ValueError:
         return (0,)
+    return (parts + (0, 0, 0))[:3] if parts else (0,)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -316,7 +318,7 @@ def check_latest(repo: str = GITHUB_REPO, token: str | None = None) -> dict:
         rel = json.loads(r.read().decode("utf-8"))
     assets = {a["name"]: {"api": a["url"], "size": a.get("size", 0), "digest": a.get("digest")}
               for a in rel.get("assets", [])}
-    return {"version": rel.get("tag_name", "").lstrip("vV"), "tag": rel.get("tag_name", ""),
+    return {"version": ".".join(map(str, parse_version(rel.get("tag_name", "")))), "tag": rel.get("tag_name", ""),
             "url": rel.get("html_url", f"https://github.com/{repo}/releases"), "notes": rel.get("body") or "",
             "assets": assets, "newer": parse_version(rel.get("tag_name", "")) > parse_version(__version__)}
 
