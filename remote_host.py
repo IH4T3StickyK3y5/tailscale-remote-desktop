@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import collections
 import concurrent.futures
 import ctypes
@@ -76,6 +77,7 @@ except ImportError as _e:  # pragma: no cover
     print(f"[!] Missing dependency: {_e.name}\n    Run: {PIP_CMD}")
     sys.exit(1)
 
+from rd_video import VideoStream, build_cmd, find_ffmpeg, kbps_for_quality, probe as probe_video  # noqa: E402
 from rd_common import (GITHUB_REPO, SCANCODES, VK_FALLBACK, LowLevelHook, UpdateError, __version__,  # noqa: E402
                        check_latest, cleanup_old_versions, download_asset, launch, mark_ready, self_test,
                        swap_back, swap_in, tailscale_lookup_ip, tailscale_peers, tailscale_self, wait_ready)
@@ -105,6 +107,11 @@ DEFAULT_CONFIG = {
     "local_priority_ms": 1500,         # ...for this long after their last input
     "lock_on_disconnect": False,       # lock Windows when the viewer disconnects
     "update_check": True,              # check GitHub for a newer release at startup
+    "video": "auto",                   # "auto" = hardware H.264 when possible, "jpeg" = always JPEG
+    "ffmpeg_path": "",                 # "" = find ffmpeg on PATH / next to the exe / winget
+    "video_fps": 30,                   # H.264 frame-rate cap (Normal/Auto). Static screens send nothing
+    "video_encoders": [],              # [] = try h264_nvenc, h264_amf, h264_qsv in that order
+    "ddagrab_output_map": {},          # {"<monitor #>": <ddagrab output_idx>} if screens come out swapped
     "github_repo": "",                 # "" = default repo
     "github_token": "",                # only needed if the repo is private (fine-grained, read-only Contents)
     "secret": None,                    # cookie signing key, generated
@@ -453,6 +460,12 @@ class Session:
         self.closed = False
         self.name = ip
         self.local_on = False
+        self.send_lock = asyncio.Lock()
+        self.client_h264 = False
+        self.codec_pref = "jpeg" if cfg.get("video") == "jpeg" else "auto"
+        self.video: VideoStream | None = None
+        self.video_task: asyncio.Task | None = None
+        self.v_drop = False
 
     # --- helpers ----------------------------------------------------------------------
     def fps(self) -> float:
@@ -488,7 +501,105 @@ class Session:
         self.buttons_down.clear()
 
     async def send_json(self, obj):
-        await self.ws.send_text(json.dumps(obj, separators=(",", ":")))
+        async with self.send_lock:
+            await self.ws.send_text(json.dumps(obj, separators=(",", ":")))
+
+    async def send_bytes(self, data: bytes):
+        async with self.send_lock:
+            await self.ws.send_bytes(data)
+
+    # --- hardware H.264 ---------------------------------------------------------------
+    def video_fps(self) -> int:
+        return int(self.cfg["eco_fps"] if self.mode == "eco" else self.cfg.get("video_fps", 30))
+
+    def video_params(self) -> tuple:
+        return (self.monitor, self.video_fps(), kbps_for_quality(self.target_q))
+
+    def video_reason(self) -> str | None:
+        v = RUNTIME.get("video") or {}
+        if self.codec_pref == "jpeg":
+            return "JPEG selected"
+        if not self.client_h264:
+            return "this client can't decode H.264 (use RemoteClient.exe or the Edge launcher)"
+        if not v.get("ok"):
+            return v.get("error") or "H.264 unavailable"
+        return None
+
+    async def send_video_status(self):
+        v = RUNTIME.get("video") or {}
+        await self.send_json({"t": "video", "on": self.video is not None,
+                              "enc": v.get("encoder") if self.video else None,
+                              "pref": self.codec_pref, "why": None if self.video else self.video_reason()})
+
+    async def video_stop(self):
+        vs, self.video = self.video, None
+        task, self.video_task = self.video_task, None
+        if vs:
+            await asyncio.to_thread(vs.stop)
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.inflight.clear()
+        self.force = True
+
+    async def video_restart(self):
+        await self.video_stop()
+        if self.paused or self.closed or self.video_reason():
+            return
+        v = RUNTIME["video"]
+        out_idx = int((self.cfg.get("ddagrab_output_map") or {}).get(str(self.monitor), self.monitor - 1))
+        mon, fps, kbps = self.video_params()
+        cmd = build_cmd(v["ffmpeg"], v["encoder"], out_idx, fps, kbps)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        vs = VideoStream(cmd, lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev))
+        try:
+            vs.start()
+        except OSError as e:
+            await self.video_failed(f"couldn't start ffmpeg: {e}")
+            return
+        self.video, self.v_drop = vs, False
+        self.inflight.clear()
+        self.video_task = asyncio.create_task(self.video_pump(vs, q))
+        log.info("H.264 %s monitor %s @ %s fps, %s kbps", v["encoder"], mon, fps, kbps)
+
+    async def video_pump(self, vs: VideoStream, q: asyncio.Queue):
+        while True:
+            ev = await q.get()
+            if vs is not self.video and ev[0] != "exit":
+                continue
+            if ev[0] == "init":
+                await self.send_json({"t": "vcfg", "codec": ev[2], "desc": base64.b64encode(ev[1]).decode(),
+                                      "w": ev[3], "h": ev[4], "enc": RUNTIME["video"]["encoder"]})
+                await self.send_video_status()
+            elif ev[0] == "frame":
+                key = ev[1]
+                now = time.monotonic()
+                while self.inflight and now - self.inflight[0] > 2.0:
+                    self.inflight.popleft()
+                if key:
+                    self.v_drop = False
+                elif self.v_drop or len(self.inflight) >= 8:
+                    self.v_drop = True  # client is behind: skip to the next keyframe (<= 2 s away)
+                    continue
+                self.inflight.append(now)
+                await self.send_bytes(bytes([1 if key else 0]) + ev[2])
+            elif ev[0] == "exit":
+                if not ev[3] and vs is self.video:
+                    self.video = None
+                    self.video_task = None
+                    await self.video_failed(f"ffmpeg stopped ({ev[1]}): {ev[2][-1] if ev[2] else 'no details'}")
+                return
+
+    async def video_failed(self, why: str):
+        log.warning("H.264 stream failed, using JPEG for this session: %s", why)
+        self.client_h264 = False
+        await self.send_json({"t": "vfail", "why": why})
+        await self.send_video_status()
+        self.kick()
 
     async def send_info(self):
         self.mons = await self.cap.monitors()
@@ -546,7 +657,24 @@ class Session:
                     self.eff_q = max(30, self.eff_q - 6)
                 elif self.rtt < 0.09 and self.eff_q < self.target_q:
                     self.eff_q = min(self.target_q, self.eff_q + 2)
+        elif t == "caps":
+            self.client_h264 = bool(msg.get("h264"))
+            t0 = time.monotonic()
+            while (RUNTIME.get("video") or {}).get("pending") and time.monotonic() - t0 < 10:
+                await asyncio.sleep(0.2)  # host is still probing the GPU encoder
+            await self.video_restart()
+            await self.send_video_status()
+        elif t == "action":
+            await self.do_action(str(msg.get("a", "")))
+        elif t == "vfail_client":
+            if self.video:
+                await self.video_stop()
+                await self.video_failed(f"client decoder: {str(msg.get('why', ''))[:200]}")
         elif t == "set":
+            before = self.video_params()
+            if msg.get("video") in ("auto", "jpeg"):
+                self.codec_pref = msg["video"]
+                before = None  # force a restart decision
             if msg.get("mode") in ("eco", "auto", "normal"):
                 self.mode = msg["mode"]
             if "scale" in msg:
@@ -556,10 +684,16 @@ class Session:
             if "monitor" in msg:
                 self.monitor = max(1, min(int(msg["monitor"]), max(1, len(self.mons))))
                 await self.send_json({"t": "mon", "monitor": self.monitor, **self.mon()})
+            if before is None or (self.video and self.video_params() != before):
+                await self.video_restart()
+                await self.send_video_status()
             self.kick()
         elif t == "pause":
             self.paused = bool(msg.get("v"))
-            if not self.paused:
+            if self.paused:
+                await self.video_stop()
+            else:
+                await self.video_restart()
                 self.kick()
         elif t == "clip_get":
             try:
@@ -581,6 +715,21 @@ class Session:
         elif t == "refresh":
             await self.send_info()
             self.kick()
+
+    async def do_action(self, a: str):
+        """Things that can't (or shouldn't) be sent as injected keys."""
+        if not IS_WIN or self.local_blocked():
+            return
+        try:
+            if a == "lock":
+                ctypes.windll.user32.LockWorkStation()  # injected Win+L is ignored by Windows
+            elif a == "taskmgr":
+                os.startfile("taskmgr.exe")  # type: ignore[attr-defined]  # ShellExecute handles its auto-elevation
+            else:
+                return
+            log.info("Action %s by %s", a, self.name)
+        except OSError as e:
+            log.warning("action %s failed: %s", a, e)
 
     async def reader(self):
         try:
@@ -607,12 +756,12 @@ class Session:
                 # stale-ack guard: never deadlock if the client dropped an ack
                 while self.inflight and time.monotonic() - self.inflight[0] > 2.0:
                     self.inflight.popleft()
-                if len(self.inflight) < 2:
+                if self.video is None and len(self.inflight) < 2:
                     force, self.force = self.force, False
                     frame = await self.cap.grab(self.monitor, self.scale, self.eff_q, self.target_q, force)
                     if frame:
                         self.inflight.append(time.monotonic())
-                        await self.ws.send_bytes(frame)
+                        await self.send_bytes(frame)
                 lb = self.local_blocked()
                 if lb != self.local_on:
                     self.local_on = lb
@@ -649,6 +798,7 @@ class Session:
             for task in (rd, sd):
                 task.cancel()
             await asyncio.gather(rd, sd, return_exceptions=True)
+            await self.video_stop()
             self.release_all()
             self.cap.close()
 
@@ -951,7 +1101,7 @@ def tray_image(status: str, size: int = 64):
     return img
 
 
-RUNTIME: dict = {"ts_ip": None, "ts_name": None}
+RUNTIME: dict = {"ts_ip": None, "ts_name": None, "video": {"ok": False, "error": "not probed"}}
 
 
 def public_url(port: int) -> str:
@@ -968,6 +1118,30 @@ def detect_tailscale(cfg) -> tuple[str | None, str | None]:
             return i, None
     v = cfg.get("tailscale_ip")
     return (v if v and v != "auto" else None), None
+
+
+def start_video_probe(cfg) -> None:
+    """Find a working hardware encoder in the background (first session waits for it, max 10 s)."""
+    if cfg.get("video") == "jpeg":
+        RUNTIME["video"] = {"ok": False, "error": "disabled in config (video: jpeg)"}
+        return
+    RUNTIME["video"] = {"pending": True}
+
+    def work():
+        res = probe_video(find_ffmpeg(cfg.get("ffmpeg_path", "")), cfg.get("video_encoders") or None)
+        RUNTIME["video"] = res
+        if res.get("ok"):
+            log.info("Video: hardware H.264 via %s", res["encoder"])
+        else:
+            log.info("Video: JPEG (%s)%s", res.get("error"), f" {res.get('tried')}" if res.get("tried") else "")
+    threading.Thread(target=work, daemon=True, name="video-probe").start()
+
+
+def video_text(_=None) -> str:
+    v = RUNTIME.get("video") or {}
+    if v.get("pending"):
+        return "Video: checking GPU encoder..."
+    return f"Video: H.264 ({v['encoder']})" if v.get("ok") else f"Video: JPEG ({v.get('error', 'H.264 off')})"[:100]
 
 
 def prepare(args) -> tuple[dict, str, int]:
@@ -989,6 +1163,7 @@ def prepare(args) -> tuple[dict, str, int]:
         bind = "0.0.0.0"
     if cfg.get("low_priority"):
         set_low_priority()
+    start_video_probe(cfg)
     # keep the autostart entry pointing at wherever the app lives now
     cur = autostart_get()
     if cur and cur != autostart_command():
@@ -1273,6 +1448,21 @@ def run_tray(args) -> int:
         message_box(f"Update failed and was rolled back to v{__version__}.\n\n{err}"
                     + ("" if ok else f"\n\n[!] The server couldn't restart. Quit and reopen Remote Host."), error=True)
 
+    def recheck_video():
+        """After installing FFmpeg: click the 'Video: JPEG (...)' line to probe again without restarting."""
+        start_video_probe(cfg)
+        refresh()
+
+        def report():
+            for _ in range(60):
+                if not (RUNTIME.get("video") or {}).get("pending"):
+                    break
+                time.sleep(0.5)
+            refresh()
+            notify(video_text() + ("" if RUNTIME["video"].get("ok") else
+                                   "\nInstall FFmpeg: winget install Gyan.FFmpeg, then click this line again."))
+        threading.Thread(target=report, daemon=True).start()
+
     def quit_app(_icon, _item):
         icon.stop()
 
@@ -1283,6 +1473,8 @@ def run_tray(args) -> int:
         Item(lambda _: f"Remote Host v{__version__}", None, enabled=False),
         Item(status_text, None, enabled=False),
         Item(ts_line, None, enabled=False),
+        Item(video_text, lambda: recheck_video(), enabled=lambda _: not (RUNTIME.get("video") or {}).get("ok")
+             and not (RUNTIME.get("video") or {}).get("pending")),
         Menu.SEPARATOR,
         Item(lambda _: f"Copy PIN  ({cfg['pin']})", lambda: copy(cfg["pin"])),
         Item(f"Copy URL  ({url})", lambda: copy(url), default=True),
@@ -1418,6 +1610,10 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #dot{width:8px;height:8px;border-radius:50%;background:#c33;display:inline-block;margin-right:4px}
 #wrap{position:absolute;top:var(--bar);left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center}
 #wrap.full{top:0}
+#wrap.scroll{overflow:auto;align-items:flex-start;justify-content:flex-start}
+#stage{position:relative;line-height:0;flex:none}
+#ov{position:absolute;left:0;top:0;pointer-events:none}
+#bar select:disabled{opacity:.45}
 #cv{outline:none;cursor:default;image-rendering:auto;background:#000}
 #cv.view{cursor:not-allowed}
 #show{position:fixed;top:2px;right:2px;display:none;z-index:5;opacity:.4;background:#22252b;color:#ddd;border:1px solid #333;border-radius:4px;cursor:pointer}
@@ -1439,12 +1635,31 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
   <div class="sep"></div>
   <label>Mode <select id="mode" title="Eco ~3fps / Auto: Eco until you touch input / Normal ~25fps">
     <option value="eco">Eco</option><option value="auto">Auto</option><option value="normal">Normal</option></select></label>
-  <label>Scale <select id="scale"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
+  <label>Video <select id="vsel" title="H.264: GPU-encoded, smooth and sharp (needs FFmpeg on the PC + the app or Edge launcher). JPEG: works everywhere">
+    <option value="auto">H.264</option><option value="jpeg">JPEG</option></select></label>
+  <label>Scale <select id="scale" title="JPEG only. Use 100% for the sharpest text"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
   <label>Q <input id="quality" type="range" min="30" max="95" step="5"><span id="qv"></span></label>
   <label>Monitor <select id="monitor"></select></label>
+  <button id="one" title="Exact 1:1 pixels: sharpest possible text (scrolls if the screen is bigger than this window)">1:1</button>
   <div class="sep"></div>
   <button id="ctl" title="Toggle input control (view-only when off)">Control</button>
   <button id="cap" title="Send ALL keys (Win, Alt+Tab, Ctrl+Esc...) to the remote PC. Release with Left Ctrl + Left Alt" style="display:none">Capture keys</button>
+  <select id="keys" title="Send a shortcut to the remote PC">
+    <option value="">Keys...</option>
+    <option value="lock">Lock PC (Win+L)</option>
+    <option value="taskmgr">Task Manager</option>
+    <option value="start">Start menu (Win)</option>
+    <option value="desktop">Show desktop (Win+D)</option>
+    <option value="taskview">Task view (Win+Tab)</option>
+    <option value="alttab">Alt+Tab</option>
+    <option value="altf4">Close window (Alt+F4)</option>
+    <option value="explorer">File Explorer (Win+E)</option>
+    <option value="run">Run (Win+R)</option>
+    <option value="settings">Settings (Win+I)</option>
+    <option value="snip">Snipping Tool (Win+Shift+S)</option>
+    <option value="ctrlesc">Ctrl+Esc</option>
+    <option value="prtsc">Print Screen</option>
+  </select>
   <div class="sep"></div>
   <button id="push" title="Laptop clipboard -> desktop">Clip &#8594;</button>
   <button id="pull" title="Desktop clipboard -> laptop">&#8592; Clip</button>
@@ -1459,7 +1674,7 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
   <span id="stat">connecting...</span>
 </div>
 <button id="show" title="Show toolbar">&#9660;</button>
-<div id="wrap"><canvas id="cv" tabindex="0"></canvas><div id="msg"></div></div>
+<div id="wrap"><div id="stage"><canvas id="cv" tabindex="0"></canvas><canvas id="ov"></canvas></div><div id="msg"></div></div>
 <div id="clipPanel"><div id="clipTitle" style="margin-bottom:6px;color:#9aa"></div><textarea id="clipText"></textarea>
   <div class="row"><button id="clipAct">Send</button><button id="clipClose">Close</button></div></div>
 <div id="toast"></div>
@@ -1469,7 +1684,8 @@ const $ = (id) => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d', {alpha: false});
 const S = { ws: null, mon: null, frame: null, cursor: null, control: true, autoclip: true, captured: false,
   connected: false, retry: 0, noReconnect: false, frames: 0, bytes: 0, lastStat: performance.now(),
-  pendingMove: null, overCanvas: false, wheelX: 0, wheelY: 0, chain: Promise.resolve(), decode: Promise.resolve() };
+  pendingMove: null, overCanvas: false, wheelX: 0, wheelY: 0, chain: Promise.resolve(), decode: Promise.resolve(),
+  dec: null, vts: 0, needKey: true, vlabel: 'JPEG', oneToOne: false, dpr: window.devicePixelRatio || 1 };
 
 // ---------- local clipboard abstraction (pywebview app > secure-context API > manual panel) ----------
 const hasPyApi = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.get_clipboard);
@@ -1494,21 +1710,26 @@ function connect() {
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.binaryType = 'blob';
   S.ws = ws;
-  ws.onopen = () => { S.connected = true; S.retry = 0; $('dot').style.background = '#3c6'; showMsg('');
-    if (document.hidden) rawSend({t: 'pause', v: true}); };
+  ws.onopen = async () => { S.connected = true; S.retry = 0; $('dot').style.background = '#3c6'; showMsg('');
+    if (document.hidden) rawSend({t: 'pause', v: true});
+    rawSend({t: 'caps', h264: await h264Supported()}); };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== 'string') { onFrame(ev.data); return; }
     const m = JSON.parse(ev.data);
     if (m.t === 'info') onInfo(m);
-    else if (m.t === 'mon') { S.mon = m; $('monitor').value = m.monitor; }
+    else if (m.t === 'mon') { S.mon = m; $('monitor').value = m.monitor; fit(); }
     else if (m.t === 'cur') { S.cursor = m; if (!S.overCanvas) draw(); }
     else if (m.t === 'clip') onClip(m);
+    else if (m.t === 'vcfg') configureDecoder(m);
+    else if (m.t === 'video') onVideoStatus(m);
+    else if (m.t === 'vfail') { closeDecoder(); toast('H.264 stopped, switched to JPEG: ' + m.why); }
     else if (m.t === 'local') { $('localBadge').style.display = m.v ? 'inline-block' : 'none'; }
     else if (m.t === 'clip_set_ok') toast(m.ok ? `Sent ${m.n} chars to desktop clipboard` : 'Desktop clipboard busy - retry');
   };
   ws.onclose = (ev) => {
     if (ws !== S.ws) return;  // stale socket from before a manual reconnect
     S.connected = false;
+    closeDecoder();
     if (S.captured) setCapture(false);
     $('localBadge').style.display = 'none'; $('dot').style.background = '#c33';
     releaseLocal();
@@ -1550,43 +1771,88 @@ function onInfo(m) {
   $('quality').value = m.quality; $('qv').textContent = m.quality;
 }
 
-// ---------- frames ----------
+// ---------- frames: JPEG (ImageBitmap) or H.264 (WebCodecs) on one canvas; cursor on an overlay ----------
+const ov = $('ov'), octx = ov.getContext('2d');
+async function h264Supported() {
+  if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') return false;  // needs a secure context
+  try { return !!(await VideoDecoder.isConfigSupported({codec: 'avc1.64002A', optimizeForLatency: true})).supported; }
+  catch (e) { return false; }
+}
+function setFrameSize(w, h) { if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; fit(); } }
+function closeDecoder() { try { if (S.dec && S.dec.state !== 'closed') S.dec.close(); } catch (e) {} S.dec = null; }
+function configureDecoder(m) {
+  closeDecoder();
+  const desc = Uint8Array.from(atob(m.desc), (c) => c.charCodeAt(0));
+  S.dec = new VideoDecoder({
+    output: onVideoFrame,
+    error: (e) => { S.needKey = true; rawSend({t: 'vfail_client', why: String(e && e.message || e)}); },
+  });
+  S.dec.configure({codec: m.codec, description: desc, optimizeForLatency: true, hardwareAcceleration: 'no-preference'});
+  S.vts = 0; S.needKey = true;
+}
+function onVideoFrame(frame) {
+  try { setFrameSize(frame.displayWidth, frame.displayHeight); ctx.drawImage(frame, 0, 0); S.frames++; }
+  finally { frame.close(); rawSend({t: 'ack'}); }
+}
+function onVideoStatus(m) {
+  S.vlabel = m.on ? 'H.264 ' + String(m.enc || '').replace('h264_', '') : 'JPEG';
+  $('vsel').value = m.pref; $('scale').disabled = !!m.on;
+  $('vsel').title = m.on ? 'Hardware H.264 is active' : ('JPEG: ' + (m.why || ''));
+}
 function onFrame(blob) {
   S.bytes += blob.size;
   S.decode = S.decode.then(async () => {
-    try {
-      const bmp = await createImageBitmap(blob);
-      if (S.frame) S.frame.close();
-      S.frame = bmp;
-      if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; fit(); }
-      draw(); S.frames++;
-    } catch (e) {}
-    rawSend({t: 'ack'});
+    let buf;
+    try { buf = new Uint8Array(await blob.arrayBuffer()); } catch (e) { rawSend({t: 'ack'}); return; }
+    if (buf[0] === 0xFF) {  // JPEG
+      try { const bmp = await createImageBitmap(blob); setFrameSize(bmp.width, bmp.height); ctx.drawImage(bmp, 0, 0); bmp.close(); S.frames++; }
+      catch (e) {}
+      rawSend({t: 'ack'}); return;
+    }
+    // H.264 access unit: [1 = keyframe | 0 = delta][AVCC sample]
+    const key = buf[0] === 1;
+    if (!S.dec || S.dec.state !== 'configured' || (S.needKey && !key)) { rawSend({t: 'ack'}); return; }
+    S.needKey = false;
+    try { S.dec.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: (S.vts += 1000), data: buf.subarray(1)})); }
+    catch (e) { S.needKey = true; rawSend({t: 'ack'}); }
   });
 }
-function draw() {
-  if (!S.frame) return;
-  ctx.drawImage(S.frame, 0, 0);
-  // remote cursor marker (only when your own pointer isn't over the canvas)
-  if (S.cursor && S.mon && !S.overCanvas) {
-    const x = (S.cursor.x - S.mon.left) / S.mon.width * cv.width, y = (S.cursor.y - S.mon.top) / S.mon.height * cv.height;
-    if (x >= 0 && y >= 0 && x <= cv.width && y <= cv.height) {
-      ctx.beginPath(); ctx.arc(x, y, 5, 0, 6.283); ctx.lineWidth = 2; ctx.strokeStyle = '#000'; ctx.stroke();
-      ctx.beginPath(); ctx.arc(x, y, 4, 0, 6.283); ctx.fillStyle = '#ffd400'; ctx.fill();
-    }
-  }
+function drawCursor() {
+  octx.clearRect(0, 0, ov.width, ov.height);
+  // remote cursor marker (only when your own pointer isn't over the screen)
+  if (!S.cursor || !S.mon || S.overCanvas) return;
+  const x = (S.cursor.x - S.mon.left) / S.mon.width * ov.width, y = (S.cursor.y - S.mon.top) / S.mon.height * ov.height;
+  if (x < 0 || y < 0 || x > ov.width || y > ov.height) return;
+  const r = 4 * S.dpr;
+  octx.beginPath(); octx.arc(x, y, r + S.dpr, 0, 6.283); octx.fillStyle = '#000'; octx.fill();
+  octx.beginPath(); octx.arc(x, y, r, 0, 6.283); octx.fillStyle = '#ffd400'; octx.fill();
 }
+const draw = drawCursor;
 function fit() {
-  const w = $('wrap').clientWidth, h = $('wrap').clientHeight;
+  const wrap = $('wrap'), w = wrap.clientWidth, h = wrap.clientHeight;
   if (!cv.width || !cv.height) return;
-  const s = Math.min(w / cv.width, h / cv.height);
-  cv.style.width = Math.floor(cv.width * s) + 'px'; cv.style.height = Math.floor(cv.height * s) + 'px';
+  const dpr = S.dpr = window.devicePixelRatio || 1;
+  const native = !!(S.mon && cv.width >= S.mon.width);  // full-resolution frame
+  let s;
+  if (S.oneToOne) s = 1 / dpr;  // exact device pixels; scroll if bigger than the window
+  else {
+    s = Math.min(w / cv.width, h / cv.height);
+    if (native) s = Math.min(s, 1 / dpr);  // never blow a full-res frame up past 1:1 -> text stays sharp
+  }
+  const cw = Math.max(1, Math.round(cv.width * s)), ch = Math.max(1, Math.round(cv.height * s));
+  cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
+  ov.style.width = cw + 'px'; ov.style.height = ch + 'px';
+  ov.width = Math.round(cw * dpr); ov.height = Math.round(ch * dpr);
+  cv.style.imageRendering = Math.abs(s * dpr - 1) < 0.01 ? 'pixelated' : 'auto';  // exact 1:1 = no resampling blur
+  wrap.classList.toggle('scroll', S.oneToOne && (cw > w || ch > h));
+  drawCursor();
 }
 window.addEventListener('resize', fit);
 
 setInterval(() => {
   const now = performance.now(), dt = (now - S.lastStat) / 1000;
-  if (S.connected) $('stat').textContent = `${(S.frames / dt).toFixed(1)} fps  ${(S.bytes / 1024 / dt).toFixed(0)} KB/s`;
+  if (S.connected) $('stat').textContent = `${(S.frames / dt).toFixed(1)} fps  ${(S.bytes / 1024 / dt).toFixed(0)} KB/s  ${S.vlabel}`;
+  if ((window.devicePixelRatio || 1) !== S.dpr) fit();  // moved to a monitor with different scaling
   S.frames = 0; S.bytes = 0; S.lastStat = now;
 }, 1000);
 
@@ -1686,6 +1952,20 @@ $('quality').onchange = (e) => { send({t: 'set', quality: parseInt(e.target.valu
 $('monitor').onchange = (e) => { send({t: 'set', monitor: parseInt(e.target.value)}); cv.focus(); };
 function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); if (!on) { releaseAll(); setCapture(false); } }
 $('cap').onclick = () => { setCapture(!S.captured); cv.focus(); };
+$('vsel').onchange = (e) => { send({t: 'set', video: e.target.value}); cv.focus(); };
+$('one').onclick = () => { S.oneToOne = !S.oneToOne; $('one').classList.toggle('on', S.oneToOne); fit(); cv.focus(); };
+const COMBOS = {
+  start: ['MetaLeft'], desktop: ['MetaLeft', 'KeyD'], taskview: ['MetaLeft', 'Tab'], alttab: ['AltLeft', 'Tab'],
+  altf4: ['AltLeft', 'F4'], explorer: ['MetaLeft', 'KeyE'], run: ['MetaLeft', 'KeyR'], settings: ['MetaLeft', 'KeyI'],
+  snip: ['MetaLeft', 'ShiftLeft', 'KeyS'], ctrlesc: ['ControlLeft', 'Escape'], prtsc: ['PrintScreen'],
+};
+function combo(keys) { keys.forEach((k) => send({t: 'kd', c: k})); keys.slice().reverse().forEach((k) => send({t: 'ku', c: k})); }
+$('keys').onchange = (e) => {
+  const v = e.target.value; e.target.value = ''; cv.focus();
+  if (!v) return;
+  if (!S.control || !S.connected) { toast('Turn Control on first'); return; }
+  if (v === 'lock' || v === 'taskmgr') send({t: 'action', a: v}); else if (COMBOS[v]) combo(COMBOS[v]);
+};
 $('capBadge').onclick = () => setCapture(false);
 $('ctl').onclick = () => { setControl(!S.control); cv.focus(); };
 function setAutoclip(on) { S.autoclip = on; $('autoclip').classList.toggle('on', on); }

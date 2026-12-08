@@ -1,0 +1,210 @@
+"""rd_common: key map, Tailscale parsing, versions, updater download/verify/self-test/swap/rollback."""
+import hashlib
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import rd_common as C
+
+
+def test_key_map():
+    assert C.code_from_hook(0x41, 0x1E, False) == "KeyA"
+    assert C.code_from_hook(0x26, 0x48, True) == "ArrowUp"
+    assert C.code_from_hook(0x5B, 0x5B, True) == "MetaLeft"
+    assert C.code_from_hook(0x0D, 0x1C, True) == "NumpadEnter"
+    assert C.code_from_hook(0x13, 0x45, False) == "Pause"
+    assert C.code_from_hook(0x7C, 0x64, False) == "F13"
+    assert C.code_from_hook(0xFF, 0x99, False) is None
+
+
+def test_tailscale_helpers():
+    me = C.tailscale_self(0)
+    assert (me["name"], me["ip"], me["self"]) == ("gaming-pc", "100.80.1.1", True)
+    assert [p["name"] for p in C.tailscale_peers(0)] == ["my-laptop", "phone"]
+    assert C.tailscale_resolve("MY-LAPTOP") == "100.80.2.2"
+    assert C.tailscale_resolve("my-laptop.tail1234.ts.net") == "100.80.2.2"
+    assert C.tailscale_lookup_ip("100.80.3.3")["name"] == "phone"
+    assert C.tailscale_lookup_ip("1.2.3.4") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a shebang script as a fake tailscale CLI")
+def test_tailscale_cli_parsing(tmp_path, monkeypatch, real_tailscale_status):
+    from stubs import FAKE_TAILNET
+    cli = tmp_path / "tailscale"
+    cli.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(FAKE_TAILNET))})\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(C, "tailscale_cli", lambda: str(cli))
+    C._TS_CACHE.update(t=0.0, data=None)
+    assert real_tailscale_status(0)["Self"]["HostName"] == "gaming-pc"
+
+
+@pytest.mark.parametrize("tag,expect", [("v1.2.0", (1, 2, 0)), ("v.1.2.0", (1, 2, 0)), ("1.2", (1, 2, 0)),
+                                        ("V1.3.0-beta", (1, 3, 0)), ("junk", (0,)), ("", (0,))])
+def test_parse_version(tag, expect):
+    assert C.parse_version(tag) == expect
+
+
+def test_version_order():
+    assert C.parse_version("v1.10.0") > C.parse_version("1.9.9") > C.parse_version("v1.2.0")
+
+
+# ---------------------------------------------------------------- fake GitHub
+PAYLOAD = b"MZ" + os.urandom(5000)
+GOOD = hashlib.sha256(PAYLOAD).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def github():
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            port = self.server.server_address[1]
+            if self.path == "/api/asset":
+                assert self.headers.get("Authorization") == "Bearer tok"
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/cdn/file")
+                self.end_headers()
+            elif self.path == "/cdn/file":  # signed CDN URLs reject requests that carry the token
+                self.send_response(400 if self.headers.get("Authorization") else 200)
+                self.end_headers()
+                if not self.headers.get("Authorization"):
+                    self.wfile.write(PAYLOAD)
+            elif self.path == "/api/sums":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(f"{GOOD}  RemoteHost.exe\n".encode())
+            elif self.path == "/api/notexe":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"hello")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def _info(base, digest):
+    return {"version": "9.9.9", "assets": {"RemoteHost.exe": {"api": base + "/api/asset", "size": len(PAYLOAD),
+                                                             "digest": digest}}}
+
+
+def test_download_verified_and_auth_not_leaked(github, tmp_path):
+    dest = C.download_asset(_info(github, "sha256:" + GOOD), "RemoteHost.exe", tmp_path / "new.exe", "tok")
+    assert dest.read_bytes() == PAYLOAD
+
+
+def test_download_bad_digest_changes_nothing(github, tmp_path):
+    with pytest.raises(C.UpdateError, match="SHA-256"):
+        C.download_asset(_info(github, "sha256:" + "0" * 64), "RemoteHost.exe", tmp_path / "x.exe", "tok")
+    assert not list(tmp_path.iterdir())
+
+
+def test_download_needs_some_checksum(github, tmp_path):
+    info = _info(github, None)
+    with pytest.raises(C.UpdateError, match="checksum"):
+        C.download_asset(info, "RemoteHost.exe", tmp_path / "y.exe", "tok")
+    info["assets"]["SHA256SUMS.txt"] = {"api": github + "/api/sums", "size": 0, "digest": None}
+    assert C.download_asset(info, "RemoteHost.exe", tmp_path / "y.exe", "tok").read_bytes() == PAYLOAD
+
+
+def test_download_rejects_non_exe(github, tmp_path):
+    info = {"assets": {"a.exe": {"api": github + "/api/notexe", "size": 5,
+                                 "digest": "sha256:" + hashlib.sha256(b"hello").hexdigest()}}}
+    with pytest.raises(C.UpdateError, match="executable"):
+        C.download_asset(info, "a.exe", tmp_path / "a.exe")
+
+
+def test_404_explains_private_repo(github):
+    with pytest.raises(C.UpdateError, match="private"):
+        C._get(github + "/nope")
+
+
+def test_check_latest(monkeypatch):
+    class R:
+        def __init__(self, d):
+            self.d = d
+
+        def read(self):
+            return json.dumps(self.d).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    rel = {"tag_name": "v.9.0.0", "html_url": "u", "body": "n",
+           "assets": [{"name": "RemoteHost.exe", "url": "x", "size": 3, "digest": "sha256:ab"}]}
+    monkeypatch.setattr(C, "_get", lambda *a, **k: R(rel))
+    info = C.check_latest()
+    assert info["newer"] and info["version"] == "9.0.0" and info["assets"]["RemoteHost.exe"]["digest"] == "sha256:ab"
+    rel["tag_name"] = "v" + C.__version__
+    assert not C.check_latest()["newer"]
+
+
+def test_self_test(tmp_path):
+    script = tmp_path / "fake.py"
+    script.write_text("import sys, pathlib\npathlib.Path(sys.argv[2]).write_text('9.9.9')\n")
+    if sys.platform == "win32":
+        exe = tmp_path / "fake.bat"
+        exe.write_text(f'@"{sys.executable}" "{script}" %*\n')
+    else:
+        exe = tmp_path / "fake.sh"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        exe.chmod(0o755)
+    C.self_test(exe, "9.9.9")
+    with pytest.raises(C.UpdateError, match="self-test"):
+        C.self_test(exe, "1.0.0")
+
+
+def test_swap_back_and_cleanup(tmp_path):
+    cur, new = tmp_path / "RemoteHost.exe", tmp_path / "RemoteHost.new.exe"
+    cur.write_text("old")
+    new.write_text("new")
+    backup = C.swap_in(cur, new)
+    assert cur.read_text() == "new" and backup.read_text() == "old" and not new.exists()
+    C.swap_back(cur, backup)
+    assert cur.read_text() == "old"
+    (tmp_path / "RemoteHost.old.exe").write_text("x")
+    C.cleanup_old_versions(cur)
+    assert sorted(p.name for p in tmp_path.glob("RemoteHost*")) == ["RemoteHost.exe"]
+
+
+def test_ready_handshake(tmp_path):
+    class P:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    class Dead(P):
+        def poll(self):
+            return 1
+
+    threading.Timer(0.3, lambda: C.ready_flag(tmp_path).write_text("4242 2.0.0")).start()
+    assert C.wait_ready(tmp_path, P(), "2.0.0", timeout=3) and not C.ready_flag(tmp_path).exists()
+    assert not C.wait_ready(tmp_path, Dead(), "2.0.0", timeout=1)
+    C.ready_flag(tmp_path).write_text("4242 1.0.0")
+    assert not C.wait_ready(tmp_path, P(), "2.0.0", timeout=0.6)
+
+
+def test_background_queue_batches():
+    got = []
+    q = C.BackgroundQueue(lambda b: got.append(list(b)))
+    for i in range(5):
+        q.put(i)
+    time.sleep(0.3)
+    assert sum(got, []) == [0, 1, 2, 3, 4]

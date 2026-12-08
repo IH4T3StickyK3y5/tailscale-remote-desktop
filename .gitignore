@@ -11,3 +11,5 @@ RemoteClient_EdgeApp.host
 SHA256SUMS.txt
 *.new.exe
 *.old*.exe
+node_modules/
+.pytest_cache/

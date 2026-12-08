@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.3.0
+**New**
+- **Hardware H.264 video.** FFmpeg's `ddagrab` captures the screen on the GPU and NVENC, AMF or Quick Sync encodes it (the first that works is picked at startup). It's streamed as fragmented MP4 and decoded with WebCodecs in the client: smooth 30 fps, sharp text, and almost no CPU on the PC. A still screen sends nothing. Falls back to JPEG automatically if FFmpeg is missing, the GPU can't encode, or the stream fails mid-session.
+- **Localhost relay in RemoteClient.exe**, so the page counts as a secure context (needed for WebCodecs and the clipboard API).
+- **Keys menu:** Lock PC and Task Manager (done on the host, since Windows ignores injected Win+L), Start, Show desktop, Task view, Alt+Tab, Alt+F4, Explorer, Run, Settings, Snipping Tool, Ctrl+Esc, Print Screen.
+- **Sharp text:** full-resolution frames are never scaled past 1:1 device pixels (correct on 125%/150% laptops), plus a **1:1** button. The cursor marker moved to its own overlay.
+- **Video selector** (H.264 / JPEG) and a status readout. The tray shows the video path. Click it to re-check after installing FFmpeg.
+- **Test suite in the repo** (`tests/`, 47 tests including real FFmpeg and headless Chrome) plus **GitHub Actions** CI.
+
+**Changed**
+- The quality slider sets the H.264 bitrate when H.264 is active. The Scale selector applies to JPEG only.
+- WebSocket sends are serialised per session (video and control messages never interleave).
+
 ## v1.2.0
 **New**
 - **Tailscale linking.** The host detects its own Tailscale IP. The client's **Find on Tailscale** lists your devices (green = host running) and saves hosts **by device name**, resolving the IP live. No IPs anywhere in the code or the repo.

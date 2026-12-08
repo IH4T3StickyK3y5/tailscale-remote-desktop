@@ -6,6 +6,8 @@ Uses the Edge WebView2 runtime built into Windows 11 (no Electron, no browser ba
   * hosts list linked to Tailscale: pick devices from your tailnet; IPs are looked up live, never stored
   * key capture like VMware: click the remote screen and Win, Alt+Tab, Ctrl+Esc... go to the remote PC.
     Left Ctrl + Left Alt releases.
+  * connects through a tiny localhost proxy: 127.0.0.1 counts as a secure context, which is what lets the
+    page use WebCodecs (hardware H.264 video) and the clipboard API over your plain-http tailnet link
   * native clipboard bridge so "Auto clip" works
   * remembers your login, built-in updater (GitHub releases)
 
@@ -153,6 +155,84 @@ def resolve_host(h: dict) -> str | None:
 
 def find_host(key: str) -> dict | None:
     return next((h for h in cfg["hosts"] if host_key(h) == key), None)
+
+
+# ------------------------------------------------------------------------------------------
+# localhost proxy (secure context -> WebCodecs H.264 + clipboard API)
+# ------------------------------------------------------------------------------------------
+class LocalProxy:
+    """Plain TCP relay 127.0.0.1:<random> -> host:port. HTTP and the WebSocket both just pass through.
+    The host still sees this PC's Tailscale IP (allowlist/devices work) and still requires the PIN."""
+
+    def __init__(self):
+        self.target: tuple[str, int] | None = None
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if IS_WIN:
+            self.srv.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", 0xFFFFFFFB), 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(64)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True, name="proxy").start()
+
+    def url_for(self, url: str) -> str:
+        u = urlparse(url)
+        self.target = (u.hostname, u.port or 80)
+        return f"http://127.0.0.1:{self.port}/"
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    def _handle(self, c: socket.socket):
+        tgt = self.target
+        try:
+            up = socket.create_connection(tgt, timeout=6) if tgt else None
+        except OSError:
+            up = None
+        if not up:
+            c.close()
+            return
+        up.settimeout(None)
+        for sk in (c, up):
+            sk.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        t = threading.Thread(target=self._pump, args=(c, up), daemon=True)
+        t.start()
+        self._pump(up, c)
+        t.join()
+        for sk in (c, up):
+            try:
+                sk.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _pump(src: socket.socket, dst: socket.socket):
+        try:
+            while True:
+                data = src.recv(1 << 16)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+PROXY: LocalProxy | None = None
+
+
+def open_url(url: str) -> str:
+    """Load url in the window via the localhost proxy (falls back to direct if the proxy is unavailable)."""
+    target = PROXY.url_for(url) if PROXY else url
+    window.load_url(target)
+    return target
 
 
 # ------------------------------------------------------------------------------------------
@@ -336,7 +416,7 @@ class Api:
         cfg["last"] = key
         save_cfg()
         window.set_title(f"Remote Desktop: {h.get('name')}")
-        window.load_url(url)
+        open_url(url)
         return {"ok": True}
 
     def show_launcher(self):
@@ -502,11 +582,15 @@ else window.addEventListener('pywebviewready', boot);
 
 
 def main():
-    global window, cfg, CAPTURE
+    global window, cfg, CAPTURE, PROXY
     post_update = "--post-update" in sys.argv
     argv = [a for a in sys.argv[1:] if a != "--post-update"]
     cfg = load_cfg()
     WEB_STORAGE.mkdir(parents=True, exist_ok=True)
+    try:
+        PROXY = LocalProxy()
+    except OSError:
+        PROXY = None  # very unlikely; the app still works, just without H.264
 
     direct = None
     if argv:
@@ -531,7 +615,7 @@ def main():
         if FROZEN:
             threading.Thread(target=cleanup_old_versions, args=(Path(sys.executable),), daemon=True).start()
         if direct and reachable(direct["url"]):
-            window.load_url(direct["url"])
+            open_url(direct["url"])
             return
         if cfg.get("auto_connect") and cfg.get("last"):
             Api().connect(cfg["last"])

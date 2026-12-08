@@ -9,7 +9,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
   picks the PC by its Tailscale name                finds its own Tailscale IP
 ```
 
-> **Current version: v1.2.0**: Tailscale linking (no hard-coded IPs), VMware-style key capture, local-user priority, in-app updates.
+> **Current version: v1.3.0**: hardware H.264 video (GPU capture + encode), a Keys shortcut menu, pin-sharp text with a 1:1 mode, and automated tests.
 
 ---
 
@@ -22,6 +22,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 - [Configuration](#%EF%B8%8F-configuration)
 - [Security](#-security)
 - [Troubleshooting](#-troubleshooting)
+- [Development & tests](#-development--tests)
 - [Running from source](#-running-from-source)
 - [Project files](#-project-files)
 
@@ -31,11 +32,14 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 
 | | |
 |---|---|
+| **Hardware H.264 video** | The PC's GPU captures and encodes the screen (NVIDIA NVENC, AMD AMF or Intel Quick Sync via FFmpeg), so it's smooth at 30 fps, sharp and light on bandwidth, and the CPU barely works. A still screen sends nothing. Falls back to JPEG automatically. |
 | **Linked to Tailscale** | The host detects its own Tailscale IP. The client lists your tailnet devices and saves them **by name**, so nothing stores an IP and an IP change doesn't break anything. |
 | **Key capture (like VMware)** | Click the remote screen and **every** key goes to the PC: Win, Alt+Tab, Ctrl+Esc and so on. **Left Ctrl + Left Alt** gives the keyboard back. |
 | **The person at the PC wins** | If someone uses the PC's own mouse or keyboard, remote input pauses until they stop, and the client shows a banner. |
 | **Light on resources** | Skips unchanged frames, stops capturing while the client is minimised, runs at below-normal priority, and lowers JPEG quality automatically on a slow link. Input hooks only run during a session. |
 | **Eco / Auto / Normal** | ~3 fps for watching, ~25 fps for controlling. Auto switches up the moment you touch input. |
+| **Sharp text** | A full-resolution screen is never stretched past 1:1 device pixels, even on a 125%/150% laptop. A **1:1** button shows exact pixels. |
+| **Keys menu** | Lock, Task Manager, Start, Win+D, Alt+Tab, Alt+F4, Snipping Tool and more, one click each. |
 | **2-way clipboard** | Buttons plus **Auto clip**: Ctrl+V pastes the laptop's clipboard on the PC, Ctrl+C copies back. |
 | **Private by default** | PIN login, allowlist of Tailscale devices, one viewer at a time, a notification on every connection, optional lock-on-disconnect. |
 | **In-app updates** | Check for and install new releases from GitHub. Downloads are verified with SHA-256 and self-tested before they replace anything, with automatic rollback if the new version fails. |
@@ -49,8 +53,9 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 ### Gaming PC (host)
 1. Download **`RemoteHost.exe`** from [Releases](../../releases) and put it somewhere permanent, e.g. `C:\Tools\RemoteHost\`.
 2. Run **`AddFirewallRule_8080.bat`** once (it asks for admin). It opens port 8080 to Tailscale addresses only.
-3. Start **`RemoteHost.exe`**. A blue monitor icon appears in the tray (check the **^** overflow).
-4. Right-click it and choose **Copy PIN**. Optionally turn on **Start with Windows**.
+3. **Recommended:** install FFmpeg for hardware H.264 video. Open a terminal and run `winget install Gyan.FFmpeg`. Without it everything still works over JPEG.
+4. Start **`RemoteHost.exe`**. A blue monitor icon appears in the tray (check the **^** overflow). The menu shows *Video: H.264 (h264_nvenc)* (or amf/qsv) when the GPU encoder is ready.
+5. Right-click it and choose **Copy PIN**. Optionally turn on **Start with Windows**.
 
 ### Laptop (client)
 1. Download **`RemoteClient.exe`** from [Releases](../../releases) and run it.
@@ -58,6 +63,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 3. Click **Connect** and enter the PIN once. You stay logged in for 30 days.
 
 > 💡 No exe? Any browser on your tailnet works: `http://<pc-tailscale-name>:8080` (with MagicDNS on) or `http://<tailscale-ip>:8080`.
+> Browsers use JPEG: they only allow the H.264 decoder (WebCodecs) on HTTPS or localhost. The app gets around this with a built-in localhost relay, and `RemoteClient_EdgeApp.bat` with a browser flag.
 
 ---
 
@@ -91,6 +97,7 @@ This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `di
 
 | Item | What it does |
 |---|---|
+| Video: H.264 (...) / JPEG (...) | Which video path is active, and why. If it says JPEG, install FFmpeg, then **click this line** to re-check without restarting |
 | Copy PIN / Copy URL / New PIN | New PIN logs every client out |
 | Accept connections | Pause switch: untick it to refuse everyone |
 | Disconnect current viewer | Kicks the active session |
@@ -107,9 +114,11 @@ This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `di
 
 | Control | What it does |
 |---|---|
-| **Mode** | Eco ≈ 3 fps · Auto (Eco until you use input, then 25 fps for 8 s) · Normal ≈ 25 fps |
-| **Scale / Q** | 50 / 75 / 100 % resolution · JPEG quality 30–95 (lowers itself on a slow link) |
-| **Monitor** | Which screen to view |
+| **Mode** | Eco ≈ 3 fps · Auto (Eco until you use input, then fast for 8 s) · Normal. With H.264, Auto and Normal run at up to 30 fps, and an unchanged screen costs nothing |
+| **Video** | **H.264** (hardware, default) or **JPEG**. The status on the right shows what's active, e.g. `H.264 nvenc` |
+| **Scale / Q** | JPEG only: 50 / 75 / 100 % resolution. **Q** is JPEG quality, or the H.264 bitrate (about 1.5 to 20 Mbit/s peak) |
+| **Monitor / 1:1** | Which screen to view · **1:1** shows exact pixels (sharpest, scrolls if bigger than the window) |
+| **Keys...** | Lock PC, Task Manager, Start, Show desktop, Task view, Alt+Tab, Alt+F4, Explorer, Run, Settings, Snipping Tool, Ctrl+Esc, Print Screen |
 | **Control / View only** | Turn input off to watch without misclicks |
 | **Capture keys** | Same as clicking the screen: Win, Alt+Tab etc. go to the PC. The blue **Keys captured** badge shows while it's on. **Left Ctrl + Left Alt** (or clicking the badge) releases it |
 | **Clip → / ← Clip / Auto clip** | Clipboard to the PC / back / automatic with Ctrl+V and Ctrl+C |
@@ -117,7 +126,7 @@ This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `di
 
 An amber **Local user active** badge means someone is using the PC itself, so your input is paused.
 
-> Ctrl+Alt+Del can never be captured (Windows reserves it). AltGr (right Alt) does **not** release capture, so UK/EU characters still work.
+> Ctrl+Alt+Del can't be captured or sent (Windows reserves it), so **Keys → Lock PC** and **Task Manager** cover the usual reasons for it. AltGr (right Alt) does **not** release capture, so UK/EU characters still work.
 
 ---
 
@@ -163,6 +172,11 @@ Most settings are in the tray menu. For the rest, use **Open config file** and r
 | `low_priority` | `true` | Below-normal CPU priority for the host |
 | `session_days` | `30` | How long a login lasts |
 | `update_check` / `github_repo` / `github_token` | `true` / `""` / `""` | See [Updates](#-updates) |
+| `video` | `auto` | `auto` = hardware H.264 when possible, `jpeg` = never use H.264 |
+| `ffmpeg_path` | `""` | Only if FFmpeg isn't found automatically (PATH, next to the exe, or winget's install) |
+| `video_fps` | `30` | H.264 frame-rate cap for Auto/Normal (Eco uses `eco_fps`) |
+| `video_encoders` | `[]` | Order to try. `[]` = `h264_nvenc`, `h264_amf`, `h264_qsv` |
+| `ddagrab_output_map` | `{}` | Only if H.264 shows the wrong screen: e.g. `{"1": 1, "2": 0}` maps monitor # to GPU output |
 
 ---
 
@@ -200,6 +214,11 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 
 | Problem | Fix |
 |---|---|
+| Video says **JPEG (FFmpeg not found)** | `winget install Gyan.FFmpeg`, then click the Video line in the tray |
+| Video says **JPEG (No hardware H.264 encoder worked)** | Update your GPU driver. Check the log for each encoder's error. Older GPUs (pre-2014) may lack H.264 encode |
+| Status shows **JPEG** in a browser | Expected: browsers only allow H.264 decoding on HTTPS or localhost. Use RemoteClient.exe or the Edge launcher |
+| H.264 shows the wrong monitor | Set `ddagrab_output_map` in the config (see above) |
+| Picture freezes for a moment, then jumps | The link or decoder fell behind, so the host skipped to the next keyframe (≤ 2 s). Lower **Q** or use Eco |
 | "Tailscale: not detected" in the tray | Tailscale isn't running or signed in on the PC. The host still works, but can't name devices |
 | **Find on Tailscale** is greyed out | The Tailscale CLI wasn't found on the laptop. Install Tailscale, or add the host manually |
 | The laptop can't connect | Check the host's dot is green, run `tailscale ping <pc-name>`, check the firewall rule, try **Open locally (test)** on the PC |
@@ -215,9 +234,22 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 
 ---
 
+## 🧪 Development & tests
+
+```bash
+pip install pytest pillow              # + ffmpeg, node + `npm i playwright` and Chrome for the full set
+python -m pytest
+```
+- **`tests/`** runs everything that doesn't need Windows. Tailscale, FastAPI, the screen and input are stubbed, but the logic is real: allowlists, tokens, local-user priority, the updater (against a fake GitHub with redirects), the tray menu, and key capture.
+- **`test_video.py`** runs the real FFmpeg pipeline (libx264 stands in for the GPU encoder) and checks every frame decodes back.
+- **`test_browser.py`** loads the real web client in headless Chrome and checks H.264 decoding via WebCodecs, the JPEG fallback, the Keys menu and sharp scaling.
+- **GitHub Actions** (`.github/workflows/tests.yml`) runs the whole suite on every push.
+
+---
+
 ## 🐍 Running from source
 
-`rd_common.py` must sit next to both scripts.
+`rd_common.py` (and `rd_video.py` for the host) must sit next to the scripts.
 
 **Host**
 ```bat
@@ -247,6 +279,8 @@ Version history: [CHANGELOG.md](CHANGELOG.md)
 | `remote_host.py` | Host: server, capture, input, built-in web client, tray app |
 | `remote_client.py` | Client app: hosts list, Tailscale discovery, key capture |
 | `rd_common.py` | Shared code: Tailscale lookup, low-level hooks, updater, key map |
+| `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, fragmented-MP4 parser |
+| `tests/`, `pytest.ini`, `.github/workflows/tests.yml` | Test suite + CI |
 | `build_apps.bat` | Builds both exes and `SHA256SUMS.txt` |
 | `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |
 | `RemoteClient_EdgeApp.bat` | Client with no install (Edge app mode) |
