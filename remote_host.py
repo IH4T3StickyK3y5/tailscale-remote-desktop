@@ -345,7 +345,7 @@ class Capturer:
 
     def _s(self):
         if self._sct is None:
-            self._sct = mss.mss()
+            self._sct = (getattr(mss, "MSS", None) or mss.mss)()  # mss>=10 renamed mss.mss -> mss.MSS
         return self._sct
 
     def _monitors(self):
@@ -835,6 +835,9 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #clipPanel textarea{width:100%;box-sizing:border-box;height:140px;background:#0e0f12;color:#ddd;border:1px solid #333;border-radius:4px;font:12px Consolas,monospace}
 #clipPanel .row{display:flex;gap:6px;margin-top:6px;justify-content:flex-end}
 #clipPanel button{background:#22252b;color:#ddd;border:1px solid #33373f;border-radius:4px;height:24px;padding:0 10px;cursor:pointer}
+#msg button{margin:10px 4px 0;padding:6px 14px;background:#2f5fd0;color:#fff;border:0;border-radius:5px;cursor:pointer;font:inherit}
+#msg button.alt{background:#33373f}
+#bar button.danger:hover{background:#7a2626;border-color:#a33}
 #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#2b2e35;padding:6px 12px;border-radius:6px;opacity:0;transition:opacity .2s;pointer-events:none}
 </style></head><body>
 <div id="bar">
@@ -854,6 +857,8 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
   <div class="sep"></div>
   <button id="fs" title="Fullscreen (toolbar hides; hover top-right to restore)">Fullscreen</button>
   <button id="hide" title="Hide toolbar">&#9650;</button>
+  <div class="sep"></div>
+  <button id="disc" class="danger" title="End the session (host stops capturing)">Disconnect</button>
   <span id="stat">connecting...</span>
 </div>
 <button id="show" title="Show toolbar">&#9660;</button>
@@ -904,14 +909,27 @@ function connect() {
     else if (m.t === 'clip_set_ok') toast(m.ok ? `Sent ${m.n} chars to desktop clipboard` : 'Desktop clipboard busy - retry');
   };
   ws.onclose = (ev) => {
+    if (ws !== S.ws) return;  // stale socket from before a manual reconnect
     S.connected = false; $('dot').style.background = '#c33';
     releaseLocal();
     if (ev.code === 4401) { location.replace('/login'); return; }
-    if (ev.code === 4000) { S.noReconnect = true; showMsg('Session taken over by another client.<br><button onclick="location.reload()">Reconnect here</button>'); return; }
+    if (ev.code === 4000) { S.noReconnect = true; showMsg('Session taken over by another client.<br><button onclick="reconnect()">Reconnect here</button>'); return; }
     if (S.noReconnect) return;
     const d = Math.min(8000, 500 * 2 ** S.retry++);
     showMsg('Disconnected - retrying...'); setTimeout(connect, d);
   };
+}
+function disconnect() {
+  S.noReconnect = true; releaseAll();
+  if (S.ws) { try { S.ws.close(1000, 'user'); } catch (e) {} }
+  $('stat').textContent = 'disconnected';
+  showMsg('Disconnected.<br><button onclick="reconnect()">Reconnect</button><button class="alt" onclick="logout()">Log out</button>');
+}
+function reconnect() { S.noReconnect = false; S.retry = 0; showMsg('Connecting...'); connect(); cv.focus(); }
+async function logout() {
+  S.noReconnect = true; if (S.ws) { try { S.ws.close(1000, 'logout'); } catch (e) {} }
+  try { await fetch('/api/logout', {method: 'POST'}); } catch (e) {}
+  location.replace('/login');
 }
 function showMsg(h) { const el = $('msg'); el.innerHTML = h; el.style.display = h ? 'block' : 'none'; }
 
@@ -1059,6 +1077,7 @@ $('clipClose').onclick = closeClip;
 
 function setBar(show) { $('bar').classList.toggle('hidden', !show); $('wrap').classList.toggle('full', !show); $('show').style.display = show ? 'none' : 'block'; fit(); }
 $('hide').onclick = () => setBar(false);
+$('disc').onclick = disconnect;
 $('show').onclick = () => setBar(true);
 $('fs').onclick = async () => {
   try { if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_fullscreen) await window.pywebview.api.toggle_fullscreen();
