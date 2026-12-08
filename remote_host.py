@@ -313,9 +313,16 @@ if IS_WIN:
 
     def set_low_priority():
         BELOW_NORMAL = 0x00004000
-        k32 = ctypes.windll.kernel32
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL)
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetCurrentProcess.argtypes = ()
+            k32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            if not k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL):
+                print(f"[!] Couldn't lower priority (WinError {ctypes.get_last_error()}); continuing.")
+        except Exception as e:  # never fatal: it's an optimisation
+            print(f"[!] Couldn't lower priority ({e}); continuing.")
 else:
     INPUT = _NoInput()
 

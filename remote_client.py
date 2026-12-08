@@ -29,7 +29,8 @@ except ImportError as e:  # pragma: no cover
     print(f"Missing dependency: {e.name}\nRun: pip install pywebview pyperclip")
     sys.exit(1)
 
-APP_DIR = Path(__file__).resolve().parent
+# Frozen (PyInstaller) builds unpack to a temp dir; keep config next to the .exe instead.
+APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CFG_PATH = APP_DIR / "remote_client_config.json"
 DEFAULTS = {"url": "http://PC-TAILSCALE-IP:8080", "width": 1600, "height": 940, "maximized": True}
 
