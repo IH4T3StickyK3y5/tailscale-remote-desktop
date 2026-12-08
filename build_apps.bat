@@ -1,0 +1,58 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+rem Builds portable RemoteHost.exe and RemoteClient.exe into .\dist
+rem   build_apps.bat            both
+rem   build_apps.bat host       host only
+rem   build_apps.bat client     client only
+rem To build with a specific Python:  set BUILD_PY=py -3.12   (then run this script)
+
+set "WHAT=%~1"
+if "%WHAT%"=="" set "WHAT=all"
+set "PY="
+if defined BUILD_PY set "PY=%BUILD_PY%"
+if not defined PY ( where py >nul 2>nul && set "PY=py -3" )
+if not defined PY ( where python >nul 2>nul && set "PY=python" )
+if not defined PY ( echo [!] Python 3 not found. & pause & exit /b 1 )
+echo Using: %PY%
+%PY% --version
+
+if /i "%WHAT%"=="client" goto client
+
+:host
+echo.
+echo === Building RemoteHost.exe ===
+%PY% -m pip install --upgrade pyinstaller pystray fastapi uvicorn websockets mss pillow pyperclip || goto fail
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteHost --icon assets\host.ico ^
+  --collect-submodules uvicorn --collect-submodules websockets --hidden-import pystray._win32 ^
+  remote_host.py || goto fail
+if /i "%WHAT%"=="host" goto done
+
+:client
+echo.
+echo === Building RemoteClient.exe ===
+%PY% -m pip install --upgrade pyinstaller pywebview pyperclip || goto clientfail
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteClient --icon assets\client.ico ^
+  remote_client.py || goto clientfail
+goto done
+
+:clientfail
+echo.
+echo [!] Client build failed. pywebview depends on pythonnet, which can lag behind the newest Python.
+echo     Install Python 3.12 or 3.13 from python.org, then run these two lines:
+echo         set BUILD_PY=py -3.12
+echo         build_apps.bat client
+pause
+exit /b 1
+
+:fail
+echo.
+echo [!] Build failed - see the output above.
+pause
+exit /b 1
+
+:done
+echo.
+echo Done. Apps are in %~dp0dist
+explorer "%~dp0dist"
+pause

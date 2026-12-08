@@ -12,8 +12,9 @@ Usage:
   python remote_host.py --bind tailscale    # bind only the Tailscale IP (falls back to 0.0.0.0 if absent)
   python remote_host.py --bind 192.168.1.20 --port 9000
   python remote_host.py --pin 482913        # override + save PIN
+  python remote_host.py --tray              # system tray app (default when built as RemoteHost.exe)
 
-Config (auto-created next to this file): remote_host_config.json
+Config + log: %APPDATA%/RemoteDesktopHost/  (an old config next to this file is migrated once)
   pin, allowed (IPs/CIDRs), fps presets, tailscale_ip, low_priority ...
 """
 from __future__ import annotations
@@ -29,8 +30,10 @@ import io
 import ipaddress
 import json
 import logging
+import logging.handlers
 import os
 import secrets
+import shutil
 import socket
 import sys
 import time
@@ -38,6 +41,14 @@ import zlib
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
+FROZEN = bool(getattr(sys, "frozen", False))  # PyInstaller exe
+__version__ = "1.1.0"
+
+# PyInstaller --windowed: no console, sys.stdout/err are None and break print()/uvicorn/logging
+if sys.stdout is None or sys.stderr is None:
+    _devnull = open(os.devnull, "w", encoding="utf-8")
+    sys.stdout = sys.stdout or _devnull
+    sys.stderr = sys.stderr or _devnull
 
 # --- DPI awareness FIRST, before anything queries screen metrics -------------------------
 # Without this, a 150%-scaled monitor reports virtualised coords and clicks land in the wrong spot.
@@ -603,7 +614,7 @@ def create_app(cfg: dict) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     allow = Allowlist(cfg["allowed"])
     limiter = LoginLimiter()
-    state = {"active": None}
+    state = {"active": None, "enabled": True, "loop": None, "on_event": None}
 
     def client_ip(conn) -> str:
         return conn.client.host if conn.client else ""
@@ -670,9 +681,14 @@ def create_app(cfg: dict) -> FastAPI:
             log.warning("BLOCKED ws bad origin %s from %s", origin, ip)
             await ws.close(code=1008)
             return
+        state["loop"] = asyncio.get_running_loop()
         await ws.accept()
         if not check_token(cfg, ws.cookies.get(COOKIE)):
             await ws.close(code=4401)
+            return
+        if not state["enabled"]:
+            log.info("REFUSED (paused) %s", ip)
+            await ws.close(code=4503)
             return
         prev = state["active"]
         if prev is not None:
@@ -684,6 +700,7 @@ def create_app(cfg: dict) -> FastAPI:
         sess = Session(ws, cfg, ip)
         state["active"] = sess
         log.info("STREAM open  %s", ip)
+        fire("open", ip)
         try:
             await sess.run()
         except WebSocketDisconnect:
@@ -694,16 +711,35 @@ def create_app(cfg: dict) -> FastAPI:
             if state["active"] is sess:
                 state["active"] = None
             log.info("STREAM close %s", ip)
+            fire("close", ip)
             try:
                 await ws.close()
             except Exception:
                 pass
 
+    def fire(kind, ip):
+        cb = state.get("on_event")
+        if cb:
+            try:
+                cb(kind, ip)
+            except Exception as e:
+                log.debug("on_event failed: %s", e)
+
+    def kick(code: int) -> bool:
+        """Close the active stream from any thread (tray). code 4401 -> client re-logs in."""
+        sess, loop = state["active"], state.get("loop")
+        if sess is None or loop is None:
+            return False
+        asyncio.run_coroutine_threadsafe(sess.ws.close(code=code), loop)
+        return True
+
+    state["kick"] = kick
+    app.state.rd = state
     return app
 
 
 # =========================================================================================
-# Startup
+# Startup helpers
 # =========================================================================================
 def local_ipv4s() -> list[str]:
     ips = set()
@@ -723,58 +759,311 @@ def can_bind(ip: str, port: int) -> bool:
         return False
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Lightweight remote desktop host")
-    ap.add_argument("--bind", help='"0.0.0.0", "tailscale", or an IP (default from config)')
-    ap.add_argument("--port", type=int)
-    ap.add_argument("--pin", help="set a new PIN (saved to config)")
-    args = ap.parse_args()
+def resolve_paths() -> None:
+    """Config/log live in %APPDATA%\\RemoteDesktopHost so the PIN survives moving/re-downloading the app.
+    A config sitting next to the script/exe (older versions) is migrated once."""
+    global CONFIG_PATH, LOG_PATH
+    here = Path(sys.executable).parent if FROZEN else APP_DIR
+    data = Path(os.environ.get("APPDATA") or str(here)) / "RemoteDesktopHost"
+    data.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH, LOG_PATH = data / "remote_host_config.json", data / "remote_host.log"
+    legacy = here / "remote_host_config.json"
+    if not CONFIG_PATH.exists() and legacy.exists():
+        shutil.copy2(legacy, CONFIG_PATH)
 
+
+def setup_logging(console: bool) -> None:
+    handlers = [logging.handlers.RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=2, encoding="utf-8")]
+    if console:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S",
+                        handlers=handlers)
+
+
+def message_box(text: str, error: bool = False) -> None:
+    if IS_WIN:
+        ctypes.windll.user32.MessageBoxW(None, text, "Remote Host", (0x10 if error else 0x40) | 0x40000)
+    else:
+        print(text)
+
+
+_MUTEX = None
+
+
+def single_instance() -> bool:
+    global _MUTEX
+    if not IS_WIN:
+        return True
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    _MUTEX = k32.CreateMutexW(None, False, "Local\\RemoteDesktopHost_singleton")
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+# --- Start with Windows (HKCU Run key, no admin needed) ----------------------------------
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "RemoteDesktopHost"
+
+
+def autostart_command() -> str:
+    if FROZEN:
+        return f'"{sys.executable}"'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --tray'
+
+
+def autostart_get() -> str | None:
+    if not IS_WIN:
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def autostart_set(on: bool) -> None:
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def make_server(app, bind: str, port: int):
+    try:  # newer uvicorn: sans-io backend (the legacy one prints a deprecation warning)
+        import uvicorn.protocols.websockets.websockets_sansio_impl  # noqa: F401
+        ws_impl = "websockets-sansio"
+    except Exception:
+        ws_impl = "websockets"
+    config = uvicorn.Config(app, host=bind, port=port, log_level="warning", access_log=False, log_config=None,
+                            ws_max_size=4 * 1024 * 1024, ws=ws_impl, timeout_graceful_shutdown=2)
+    return uvicorn.Server(config)
+
+
+def tray_image(status: str, size: int = 64):
+    """Monitor glyph drawn at runtime (no bundled assets). status: idle | live | paused."""
+    from PIL import ImageDraw
+    colour = {"idle": (79, 140, 255), "live": (51, 204, 102), "paused": (128, 128, 128)}[status]
+    s = size / 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([4 * s, 8 * s, 60 * s, 46 * s], radius=6 * s, fill=(30, 32, 38, 255),
+                        outline=(220, 220, 220, 255), width=max(1, int(3 * s)))
+    d.rounded_rectangle([10 * s, 14 * s, 54 * s, 40 * s], radius=3 * s, fill=colour + (255,))
+    d.rectangle([28 * s, 46 * s, 36 * s, 53 * s], fill=(220, 220, 220, 255))
+    d.rounded_rectangle([18 * s, 52 * s, 46 * s, 58 * s], radius=2 * s, fill=(220, 220, 220, 255))
+    return img
+
+
+def prepare(args) -> tuple[dict, str, int]:
     cfg = load_config()
     if args.pin:
         cfg["pin"] = args.pin
         save_config(cfg)
     port = args.port or int(cfg["port"])
     bind = args.bind or cfg["bind"]
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S",
-                        handlers=[logging.StreamHandler(sys.stdout),
-                                  logging.FileHandler(LOG_PATH, encoding="utf-8")])
-
-    ips = local_ipv4s()
-    ts_ips = [i for i in ips if ipaddress.ip_address(i) in ipaddress.ip_network("100.64.0.0/10")]
     if bind == "tailscale":
         bind = cfg["tailscale_ip"]
     if bind not in ("0.0.0.0", "127.0.0.1") and not can_bind(bind, port):
-        print(f"[!] Can't bind {bind}:{port} (Tailscale down / IP changed?). Falling back to 0.0.0.0 - "
-              f"allowlist still applies.")
+        log.warning("Can't bind %s:%s (Tailscale down / IP changed?). Falling back to 0.0.0.0", bind, port)
         bind = "0.0.0.0"
-
     if cfg.get("low_priority"):
         set_low_priority()
+    # keep the autostart entry pointing at wherever the app lives now
+    cur = autostart_get()
+    if cur and cur != autostart_command():
+        try:
+            autostart_set(True)
+        except OSError:
+            pass
+    return cfg, bind, port
 
-    url_ts = f"http://{cfg['tailscale_ip']}:{port}"
-    print("\n  Remote host running  (Ctrl+C to stop)")
-    print(f"    Tailscale : {url_ts}")
+
+# =========================================================================================
+# Console mode
+# =========================================================================================
+def run_console(args) -> int:
+    cfg, bind, port = prepare(args)
+    ips = local_ipv4s()
+    ts_ips = [i for i in ips if ipaddress.ip_address(i) in ipaddress.ip_network("100.64.0.0/10")]
+    print(f"\n  Remote host v{__version__} running  (Ctrl+C to stop)")
+    print(f"    Tailscale : http://{cfg['tailscale_ip']}:{port}")
     if cfg["tailscale_ip"] not in ips and ips:
         print(f"    [!] {cfg['tailscale_ip']} not found on this machine. Tailscale IPs seen: {ts_ips or 'none'}")
     for i in ips:
         if i != cfg["tailscale_ip"] and bind == "0.0.0.0":
             print(f"    Other     : http://{i}:{port}")
     print(f"    Bound to  : {bind}:{port}")
-    print(f"    PIN       : {cfg['pin']}   (change in {CONFIG_PATH.name}, or --pin)")
+    print(f"    PIN       : {cfg['pin']}")
     print(f"    Allowed   : {', '.join(cfg['allowed']) or 'EVERYONE'}")
-    print(f"    Log       : {LOG_PATH.name}\n")
+    print(f"    Config    : {CONFIG_PATH}")
+    print(f"    Log       : {LOG_PATH}\n")
     if not IS_WIN:
         print("[!] Not Windows: input injection disabled (capture only).")
+    make_server(create_app(cfg), bind, port).run()
+    return 0
 
-    try:  # newer uvicorn: sans-io backend (the legacy one prints a deprecation warning)
-        import uvicorn.protocols.websockets.websockets_sansio_impl  # noqa: F401
-        ws_impl = "websockets-sansio"
-    except Exception:
-        ws_impl = "websockets"
-    uvicorn.run(create_app(cfg), host=bind, port=port, log_level="warning", access_log=False,
-                ws_max_size=4 * 1024 * 1024, ws=ws_impl)
+
+# =========================================================================================
+# Tray mode (default for RemoteHost.exe)
+# =========================================================================================
+def run_tray(args) -> int:
+    import threading
+    import webbrowser
+
+    try:
+        import pystray
+    except ImportError:
+        message_box("pystray is missing.\n\npip install pystray", error=True)
+        return 1
+
+    cfg, bind, port = prepare(args)
+    app = create_app(cfg)
+    st = app.state.rd
+    server = make_server(app, bind, port)
+    th = threading.Thread(target=server.run, name="uvicorn", daemon=True)
+    th.start()
+    t0 = time.time()
+    while not server.started and th.is_alive() and time.time() - t0 < 10:
+        time.sleep(0.05)
+    if not server.started:
+        message_box(f"Remote Host couldn't start on {bind}:{port}.\n\nIs port {port} already in use "
+                    f"(another copy, or StartRemoteHost.bat)?\n\nLog: {LOG_PATH}", error=True)
+        return 1
+
+    url = f"http://{cfg['tailscale_ip']}:{port}"
+    log.info("Tray host v%s on %s:%s (%s)", __version__, bind, port, url)
+
+    def status_key():
+        return "paused" if not st["enabled"] else ("live" if st["active"] else "idle")
+
+    def status_text(_=None):
+        if not st["enabled"]:
+            return "Paused: not accepting connections"
+        if st["active"]:
+            return f"Streaming to {st['active'].ip}"
+        return "Idle: waiting for a connection"
+
+    def refresh():
+        k = status_key()
+        icon.icon = tray_image(k)
+        icon.title = f"Remote Host: {status_text()}"
+        icon.update_menu()
+
+    def on_event(kind, ip):
+        refresh()
+        if kind == "open":
+            try:
+                icon.notify(f"{ip} connected and is viewing this PC.", "Remote Host")
+            except Exception:
+                pass
+
+    st["on_event"] = on_event
+
+    def copy(text):
+        try:
+            pyperclip.copy(text)
+        except Exception:
+            pass
+
+    def toggle_enabled(_icon, _item):
+        st["enabled"] = not st["enabled"]
+        if not st["enabled"]:
+            st["kick"](4503)
+        log.info("Connections %s from tray", "enabled" if st["enabled"] else "PAUSED")
+        refresh()
+
+    def new_pin(_icon, _item):
+        cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
+        save_config(cfg)
+        st["kick"](4401)  # PIN is in the cookie key -> every session is now logged out
+        log.info("PIN changed from tray")
+        copy(cfg["pin"])
+        refresh()
+        try:
+            icon.notify(f"New PIN {cfg['pin']} (copied). All clients logged out.", "Remote Host")
+        except Exception:
+            pass
+
+    def toggle_autostart(_icon, _item):
+        try:
+            autostart_set(not autostart_get())
+        except OSError as e:
+            message_box(f"Couldn't change startup setting:\n{e}", error=True)
+        refresh()
+
+    def open_path(p):
+        try:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        except Exception as e:
+            message_box(f"Couldn't open {p}:\n{e}", error=True)
+
+    def quit_app(_icon, _item):
+        icon.stop()
+
+    Item, Menu = pystray.MenuItem, pystray.Menu
+    menu = Menu(
+        Item(lambda _: f"Remote Host v{__version__}", None, enabled=False),
+        Item(status_text, None, enabled=False),
+        Menu.SEPARATOR,
+        Item(lambda _: f"Copy PIN  ({cfg['pin']})", lambda: copy(cfg["pin"])),
+        Item(f"Copy URL  ({url})", lambda: copy(url), default=True),
+        Item("New PIN (logs everyone out)", new_pin),
+        Menu.SEPARATOR,
+        Item("Accept connections", toggle_enabled, checked=lambda _: st["enabled"]),
+        Item("Disconnect current viewer", lambda: st["kick"](4001), enabled=lambda _: st["active"] is not None),
+        Item("Start with Windows", toggle_autostart, checked=lambda _: bool(autostart_get())),
+        Menu.SEPARATOR,
+        Item("Open locally (test)", lambda: webbrowser.open(f"http://127.0.0.1:{port}")),
+        Item("Open config file", lambda: open_path(CONFIG_PATH)),
+        Item("Open log", lambda: open_path(LOG_PATH)),
+        Menu.SEPARATOR,
+        Item("Quit", quit_app),
+    )
+    icon = pystray.Icon("RemoteDesktopHost", tray_image("idle"), "Remote Host: idle", menu)
+    icon.run()  # blocks until Quit
+
+    st["enabled"] = False
+    st["kick"](1001)
+    server.should_exit = True
+    th.join(timeout=4)
+    logging.shutdown()
+    os._exit(0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Lightweight remote desktop host")
+    ap.add_argument("--bind", help='"0.0.0.0", "tailscale", or an IP (default from config)')
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--pin", help="set a new PIN (saved to config)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--tray", action="store_true", help="run as a system tray app (default for the .exe)")
+    mode.add_argument("--console", action="store_true", help="run in the console (default for the script)")
+    args = ap.parse_args()
+    tray = args.tray or (FROZEN and not args.console)
+
+    resolve_paths()
+    setup_logging(console=not tray)
+    if not single_instance():
+        msg = "Remote Host is already running (check the system tray)."
+        message_box(msg) if tray else print(f"[!] {msg}")
+        return 1
+    try:
+        return run_tray(args) if tray else run_console(args)
+    except Exception as e:
+        log.exception("fatal")
+        if tray:
+            message_box(f"Remote Host crashed:\n{e}\n\nLog: {LOG_PATH}", error=True)
+            return 1
+        raise
 
 
 # =========================================================================================
@@ -913,6 +1202,8 @@ function connect() {
     S.connected = false; $('dot').style.background = '#c33';
     releaseLocal();
     if (ev.code === 4401) { location.replace('/login'); return; }
+    if (ev.code === 4001) { S.noReconnect = true; showMsg('Disconnected by the host.' + navBtns('Reconnect')); return; }
+    if (ev.code === 4503) { S.noReconnect = true; showMsg('The host is paused (not accepting connections).' + navBtns('Retry')); return; }
     if (ev.code === 4000) { S.noReconnect = true; showMsg('Session taken over by another client.<br><button onclick="reconnect()">Reconnect here</button>'); return; }
     if (S.noReconnect) return;
     const d = Math.min(8000, 500 * 2 ** S.retry++);
@@ -923,7 +1214,12 @@ function disconnect() {
   S.noReconnect = true; releaseAll();
   if (S.ws) { try { S.ws.close(1000, 'user'); } catch (e) {} }
   $('stat').textContent = 'disconnected';
-  showMsg('Disconnected.<br><button onclick="reconnect()">Reconnect</button><button class="alt" onclick="logout()">Log out</button>');
+  showMsg('Disconnected.' + navBtns('Reconnect'));
+}
+function navBtns(label) {
+  const hosts = (window.pywebview && window.pywebview.api && window.pywebview.api.show_launcher)
+    ? '<button class="alt" onclick="pywebview.api.show_launcher()">Hosts</button>' : '';
+  return `<br><button onclick="reconnect()">${label}</button><button class="alt" onclick="logout()">Log out</button>${hosts}`;
 }
 function reconnect() { S.noReconnect = false; S.retry = 0; showMsg('Connecting...'); connect(); cv.focus(); }
 async function logout() {
@@ -1093,6 +1389,6 @@ connect(); cv.focus();
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         pass
