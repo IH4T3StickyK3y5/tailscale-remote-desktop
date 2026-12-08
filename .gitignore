@@ -1,0 +1,9 @@
+# secrets: PIN + cookie signing key live here
+remote_host_config.json
+remote_client_config.json
+*.log
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
