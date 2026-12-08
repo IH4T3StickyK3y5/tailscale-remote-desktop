@@ -413,7 +413,7 @@ class Session:
         self.wake = asyncio.Event()
         self.inflight = collections.deque()  # send timestamps awaiting ack
         self.rtt = 0.05
-        self.last_input = 0.0
+        self.last_input = float("-inf")
         self.keys_down: set[str] = set()
         self.buttons_down: set[int] = set()
         self.mons: list[dict] = []
@@ -768,8 +768,13 @@ def main():
     if not IS_WIN:
         print("[!] Not Windows: input injection disabled (capture only).")
 
+    try:  # newer uvicorn: sans-io backend (the legacy one prints a deprecation warning)
+        import uvicorn.protocols.websockets.websockets_sansio_impl  # noqa: F401
+        ws_impl = "websockets-sansio"
+    except Exception:
+        ws_impl = "websockets"
     uvicorn.run(create_app(cfg), host=bind, port=port, log_level="warning", access_log=False,
-                ws_max_size=4 * 1024 * 1024, ws="websockets")
+                ws_max_size=4 * 1024 * 1024, ws=ws_impl)
 
 
 # =========================================================================================
