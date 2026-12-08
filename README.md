@@ -10,7 +10,6 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 ```
 
 > **Current version: v1.2.0**: Tailscale linking (no hard-coded IPs), VMware-style key capture, local-user priority, in-app updates.
-> Using an older copy? See [Older versions](#-older-versions).
 
 ---
 
@@ -24,7 +23,6 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 - [Security](#-security)
 - [Troubleshooting](#-troubleshooting)
 - [Running from source](#-running-from-source)
-- [Older versions](#-older-versions)
 - [Project files](#-project-files)
 
 ---
@@ -238,35 +236,7 @@ RemoteClient_EdgeApp.bat            :: no install: Edge app mode (asks for the h
 
 ---
 
-## 🕰️ Older versions
-
-| | v1.0.x | v1.1.x | v1.2.x |
-|---|---|---|---|
-| Host | `StartRemoteHost.bat` console | `RemoteHost.exe` tray | tray + updater, allowed devices, local priority |
-| Client | `RemoteClient.bat` / browser | `RemoteClient.exe` hosts list | + Find on Tailscale, key capture, updater |
-| Host address | IP in config | IP in config | **detected from Tailscale** |
-| Host config | next to the script | `%APPDATA%\RemoteDesktopHost\` | same |
-| Client config | `remote_client_config.json` next to the script | `%APPDATA%\RemoteDesktopClient\` | same, hosts saved by device name |
-
-**Upgrading is automatic.** v1.2 keeps your PIN and converts saved hosts that used a Tailscale IP into device names (when Tailscale is running).
-
-<details>
-<summary><b>v1.0.x instructions</b> (console host)</summary>
-
-1. Host: run `AddFirewallRule_8080.bat` once, then `StartRemoteHost.bat`. The URL and PIN are printed in the console.
-2. Laptop: `RemoteClient.bat` (needs `pip install pywebview pyperclip`), `RemoteClient_EdgeApp.bat`, or a browser at `http://<host-tailscale-ip>:8080`.
-3. The PIN lives in `remote_host_config.json` beside `remote_host.py`. Each new unzipped folder created a new PIN (fixed in v1.1).
-
-Fixed since v1.0.0: startup crash in `set_low_priority` (v1.0.1); deprecation warnings and the missing Disconnect button (v1.0.2).
-</details>
-
-<details>
-<summary><b>v1.1.x instructions</b> (tray host, IP-based hosts)</summary>
-
-Same as the current quick start, but the client's hosts list held URLs with IPs, typed in manually, and there was no key capture, local priority or updater. Update by downloading the v1.2 exes once. After that, the in-app updater handles it.
-</details>
-
-Full history: [CHANGELOG.md](CHANGELOG.md)
+Version history: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
