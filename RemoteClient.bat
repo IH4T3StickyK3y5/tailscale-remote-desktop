@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Laptop side: native window client (Edge WebView2). Put this folder anywhere on laptop.
+rem Laptop side: native window client (Edge WebView2). Put this folder anywhere on the client PC.
 cd /d "%~dp0"
 
 set "PY=" & set "PYW="

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Remote Host - gaming-pc
+title Remote Host
 cd /d "%~dp0"
 
 rem Prefer the py launcher (avoids the Microsoft Store "python" alias stub)

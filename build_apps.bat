@@ -1,7 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-rem Builds portable RemoteHost.exe and RemoteClient.exe into .\dist
+rem Builds portable RemoteHost.exe and RemoteClient.exe (+ SHA256SUMS.txt) into .\dist
+rem rd_common.py must be next to remote_host.py / remote_client.py (PyInstaller bundles it automatically).
 rem   build_apps.bat            both
 rem   build_apps.bat host       host only
 rem   build_apps.bat client     client only
@@ -52,6 +53,10 @@ pause
 exit /b 1
 
 :done
+echo.
+echo Writing dist\SHA256SUMS.txt (attach it to the release: the in-app updater verifies downloads with it)
+powershell -NoProfile -Command "Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii dist\SHA256SUMS.txt"
+type dist\SHA256SUMS.txt
 echo.
 echo Done. Apps are in %~dp0dist
 explorer "%~dp0dist"

@@ -1,5 +1,5 @@
 @echo off
-rem Run ONCE on gaming-pc. Allows TCP 8080 inbound from the Tailscale range only (100.64.0.0/10).
+rem Run ONCE on the host PC. Allows TCP 8080 inbound from the Tailscale range only (100.64.0.0/10).
 net session >nul 2>nul || (
   powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
   exit /b

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-remote_client.py - small native client for remote_host.py (runs on laptop).
+remote_client.py - small native client for remote_host.py (runs on the laptop).
 
-Uses the Edge WebView2 runtime built into Windows 11, so no Electron and no browser bars.
-  * host list: saved hosts with online dots, add/remove, optional auto-connect to the last one
-  * native clipboard bridge so "Auto clip" works (Ctrl+V pushes your clipboard, Ctrl+C pulls it back)
-  * Ctrl+W / Ctrl+T / Ctrl+N go to the remote PC instead of closing anything
-  * remembers your login (cookies in %LOCALAPPDATA%\\RemoteDesktopClient)
+Uses the Edge WebView2 runtime built into Windows 11 (no Electron, no browser bars).
+  * hosts list linked to Tailscale: pick devices from your tailnet; IPs are looked up live, never stored
+  * key capture like VMware: click the remote screen and Win, Alt+Tab, Ctrl+Esc... go to the remote PC.
+    Left Ctrl + Left Alt releases.
+  * native clipboard bridge so "Auto clip" works
+  * remembers your login, built-in updater (GitHub releases)
 
 pip install pywebview pyperclip
-Run:  pythonw remote_client.py            (or RemoteClient.bat, or the built RemoteClient.exe)
-      pythonw remote_client.py http://PC-TAILSCALE-IP:8080     (connect straight to a URL)
-Config: %APPDATA%\\RemoteDesktopClient\\config.json
+Needs rd_common.py next to it.  Config: %APPDATA%\\RemoteDesktopClient\\config.json
 """
 from __future__ import annotations
 
@@ -20,15 +19,31 @@ import os
 import socket
 import sys
 import threading
+import time
+import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
-__version__ = "1.1.0"
-FROZEN = bool(getattr(sys, "frozen", False))
 if sys.stdout is None or sys.stderr is None:  # PyInstaller --windowed
     _devnull = open(os.devnull, "w", encoding="utf-8")
     sys.stdout = sys.stdout or _devnull
     sys.stderr = sys.stderr or _devnull
+
+from rd_common import (FROZEN, GITHUB_REPO, IS_WIN, BackgroundQueue, LowLevelHook, UpdateError,  # noqa: E402
+                       __version__, check_latest, cleanup_old_versions, code_from_hook, download_asset, launch,
+                       mark_ready, own_window_is_foreground, self_test, swap_back, swap_in, tailscale_cli,
+                       tailscale_peers, tailscale_resolve, tailscale_lookup_ip, wait_ready)
+
+
+def _selftest(out: str) -> int:
+    import pyperclip  # noqa: F401
+    import webview  # noqa: F401
+    Path(out).write_text(__version__, "utf-8")
+    return 0
+
+
+if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+    sys.exit(_selftest(sys.argv[2]))
 
 try:
     import pyperclip
@@ -42,9 +57,12 @@ DATA = Path(os.environ.get("APPDATA") or str(HERE)) / "RemoteDesktopClient"
 CFG_PATH = DATA / "config.json"
 WEB_STORAGE = Path(os.environ.get("LOCALAPPDATA") or str(DATA)) / "RemoteDesktopClient"
 DEFAULTS = {
-    "hosts": [{"name": "gaming-pc", "url": "http://PC-TAILSCALE-IP:8080"}],
-    "last": None,
+    "hosts": [],                 # {"name", "ts": tailscale device name, "port"} or {"name", "url"} (manual)
+    "last": None,                # host key ("ts:<name>" or the manual url)
     "auto_connect": False,
+    "update_check": True,
+    "github_repo": "",
+    "github_token": "",
     "width": 1600, "height": 940, "maximized": True,
 }
 
@@ -54,6 +72,12 @@ _lock = threading.Lock()
 
 
 # ------------------------------------------------------------------------------------------
+# config
+# ------------------------------------------------------------------------------------------
+def host_key(h: dict) -> str:
+    return f"ts:{h['ts'].lower()}" if h.get("ts") else h.get("url", "")
+
+
 def load_cfg() -> dict:
     DATA.mkdir(parents=True, exist_ok=True)
     c = json.loads(json.dumps(DEFAULTS))
@@ -62,17 +86,33 @@ def load_cfg() -> dict:
             c.update(json.loads(CFG_PATH.read_text("utf-8")))
         except Exception:
             pass
-    else:
-        legacy = HERE / "remote_client_config.json"  # v1.0.x kept a single URL next to the script
-        if legacy.exists():
-            try:
-                url = json.loads(legacy.read_text("utf-8")).get("url")
-                if url and not any(h["url"] == url for h in c["hosts"]):
-                    c["hosts"].insert(0, {"name": urlparse(url).hostname or url, "url": url})
-            except Exception:
-                pass
-        save_cfg(c)
+    legacy = HERE / "remote_client_config.json"  # v1.0.x kept a single URL next to the script
+    if not CFG_PATH.exists() and legacy.exists():
+        try:
+            url = json.loads(legacy.read_text("utf-8")).get("url")
+            if url:
+                c["hosts"].append({"name": urlparse(url).hostname or url, "url": url})
+        except Exception:
+            pass
+    migrate_ip_hosts(c)
+    save_cfg(c)
     return c
+
+
+def migrate_ip_hosts(c: dict) -> None:
+    """v1.1 stored URLs with Tailscale IPs. If Tailscale knows the device, store its name instead."""
+    for h in c["hosts"]:
+        if h.get("ts") or not h.get("url"):
+            continue
+        u = urlparse(h["url"])
+        node = tailscale_lookup_ip(u.hostname or "") if u.hostname else None
+        if node:
+            h.pop("url")
+            h.update(ts=node["name"], port=u.port or 8080, name=h.get("name") or node["name"])
+            if c.get("last") in (f"{u.scheme}://{u.netloc}", u.geturl()):
+                c["last"] = host_key(h)
+    if isinstance(c.get("last"), str) and c["last"] and not any(host_key(h) == c["last"] for h in c["hosts"]):
+        c["last"] = None
 
 
 def save_cfg(c: dict | None = None) -> None:
@@ -103,34 +143,178 @@ def reachable(url: str, timeout: float = 2.0) -> bool:
         return False
 
 
-def host_name(url: str) -> str:
-    return next((h["name"] for h in cfg["hosts"] if h["url"] == url), urlparse(url).hostname or url)
+def resolve_host(h: dict) -> str | None:
+    """Host entry -> URL to open right now. Tailscale names are resolved live (falls back to MagicDNS)."""
+    if h.get("url"):
+        return h["url"]
+    ip = tailscale_resolve(h["ts"]) or tailscale_resolve(h["ts"], max_age=0)
+    return f"http://{ip or h['ts']}:{h.get('port', 8080)}"
 
 
+def find_host(key: str) -> dict | None:
+    return next((h for h in cfg["hosts"] if host_key(h) == key), None)
+
+
+# ------------------------------------------------------------------------------------------
+# key capture (VMware-style)
+# ------------------------------------------------------------------------------------------
+class KeyCapture:
+    """While captured and our window is in front, a low-level hook swallows every key (Win, Alt+Tab,
+    Ctrl+Esc...) and forwards it to the page, which sends it to the host. Left Ctrl + Left Alt releases.
+    Ctrl+Alt+Del can't be captured: Windows reserves it."""
+
+    def __init__(self):
+        self.captured = False
+        self.phys: set[int] = set()
+        self.fwd = BackgroundQueue(self._deliver)
+        self.hook = LowLevelHook(keyboard=True, mouse=False, callback=self._cb) if IS_WIN else None
+        self.ok = bool(self.hook and self.hook.start())
+
+    def set(self, on: bool):
+        on = bool(on) and self.ok
+        if on == self.captured:
+            return
+        self.captured = on
+        self.phys.clear()
+        self._js(f"window.rdCaptureChanged && rdCaptureChanged({'true' if on else 'false'})")
+
+    def _cb(self, kind, msg, info):
+        if not self.captured or info["injected"]:
+            return False
+        if not own_window_is_foreground():  # clicked away -> drop capture, let keys through
+            self.captured = False
+            self.fwd.put(("js", "window.rdCaptureChanged && rdCaptureChanged(false)"))
+            return False
+        down = msg in (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
+        vk = info["vk"]
+        if down:
+            self.phys.add(vk)
+        else:
+            self.phys.discard(vk)
+        if down and {0xA2, 0xA4} <= self.phys:  # Left Ctrl + Left Alt (AltGr = RAlt, so it doesn't trigger)
+            self.captured = False
+            self.phys.clear()
+            self.fwd.put(("js", "window.rdCaptureChanged && rdCaptureChanged(false)"))
+            return True
+        code = code_from_hook(vk, info["scan"], info["extended"])
+        if code:
+            self.fwd.put(("key", code, down))
+        return True  # swallow: the laptop never sees it
+
+    def _deliver(self, batch):
+        keys = [[b[1], b[2]] for b in batch if b[0] == "key"]
+        if keys:
+            self._js(f"window.rdKeys && rdKeys({json.dumps(keys)})")
+        for b in batch:
+            if b[0] == "js":
+                self._js(b[1])
+
+    @staticmethod
+    def _js(code: str):
+        try:
+            if window:
+                window.evaluate_js(code)
+        except Exception:
+            pass
+
+
+CAPTURE: KeyCapture | None = None
+
+
+# ------------------------------------------------------------------------------------------
+# updates
+# ------------------------------------------------------------------------------------------
+def update_settings():
+    return (cfg.get("github_repo") or GITHUB_REPO), (cfg.get("github_token") or None)
+
+
+def install_update(info: dict, token) -> dict:
+    """Download, verify, self-test, swap, start the new version and wait for it; roll back on failure."""
+    if not FROZEN:
+        webbrowser.open(info["url"])
+        return {"ok": False, "error": "Running from source: opened the release page instead."}
+    exe = Path(sys.executable)
+    new = exe.with_name(exe.stem + ".new" + exe.suffix)
+    try:
+        download_asset(info, "RemoteClient.exe", new, token)
+        self_test(new, info["version"])
+    except (UpdateError, OSError) as e:
+        new.unlink(missing_ok=True)
+        return {"ok": False, "error": f"Update cancelled, nothing was changed: {e}"}
+    backup = None
+    try:
+        backup = swap_in(exe, new)
+        proc = launch(exe, ["--post-update"])
+        if wait_ready(DATA, proc, info["version"]):
+            threading.Timer(0.3, lambda: os._exit(0)).start()
+            return {"ok": True}
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        time.sleep(1)
+        swap_back(exe, backup)
+        return {"ok": False, "error": "The new version didn't start properly, so it was rolled back."}
+    except Exception as e:
+        if backup is not None:
+            try:
+                swap_back(exe, backup)
+            except OSError:
+                pass
+        return {"ok": False, "error": f"Update failed and was rolled back: {e}"}
+
+
+# ------------------------------------------------------------------------------------------
+# JS API
 # ------------------------------------------------------------------------------------------
 class Api:
     """Exposed to every page in the window as window.pywebview.api.* (methods only, no attributes)."""
 
-    # host list
+    # --- host list -----------------------------------------------------------------------
     def get_state(self):
-        return {"hosts": cfg["hosts"], "last": cfg.get("last"), "auto": bool(cfg.get("auto_connect")),
-                "version": __version__}
+        hosts = [{"key": host_key(h), "name": h.get("name") or h.get("ts") or h.get("url"),
+                  "detail": (f"Tailscale: {h['ts']}" if h.get("ts") else h.get("url")), "ts": bool(h.get("ts"))}
+                 for h in cfg["hosts"]]
+        return {"hosts": hosts, "last": cfg.get("last"), "auto": bool(cfg.get("auto_connect")),
+                "version": __version__, "tailscale": bool(tailscale_cli()), "frozen": FROZEN}
 
-    def ping(self, url):
-        return reachable(url)
+    def ping(self, key):
+        h = find_host(key)
+        url = resolve_host(h) if h else None
+        return bool(url) and reachable(url)
+
+    def ts_devices(self):
+        peers = tailscale_peers(max_age=0)
+        known = {h["ts"].lower() for h in cfg["hosts"] if h.get("ts")}
+        return [{"name": p["name"], "online": p["online"], "os": p["os"], "added": p["name"].lower() in known}
+                for p in peers]
+
+    def ts_probe(self, name, port=8080):
+        ip = tailscale_resolve(name)
+        return bool(ip) and reachable(f"http://{ip}:{int(port)}", timeout=1.5)
+
+    def add_ts_host(self, name, port=8080):
+        if not any(h.get("ts", "").lower() == name.lower() for h in cfg["hosts"]):
+            cfg["hosts"].append({"name": name, "ts": name, "port": int(port or 8080)})
+            save_cfg()
+        return True
 
     def add_host(self, name, url):
         url = normalise_url(url)
         if not url:
-            return {"ok": False, "error": "Enter an address like PC-TAILSCALE-IP:8080"}
+            return {"ok": False, "error": "Enter an address like my-pc:8080 or 100.x.y.z:8080"}
+        node = tailscale_lookup_ip(urlparse(url).hostname or "")
+        if node:  # typed a Tailscale IP: store the device name instead
+            self.add_ts_host(node["name"], urlparse(url).port or 8080)
+            return {"ok": True}
         name = (name or "").strip() or urlparse(url).hostname
-        cfg["hosts"] = [h for h in cfg["hosts"] if h["url"] != url] + [{"name": name, "url": url}]
+        cfg["hosts"] = [h for h in cfg["hosts"] if h.get("url") != url] + [{"name": name, "url": url}]
         save_cfg()
         return {"ok": True}
 
-    def remove_host(self, url):
-        cfg["hosts"] = [h for h in cfg["hosts"] if h["url"] != url]
-        if cfg.get("last") == url:
+    def remove_host(self, key):
+        cfg["hosts"] = [h for h in cfg["hosts"] if host_key(h) != key]
+        if cfg.get("last") == key:
             cfg["last"] = None
         save_cfg()
         return True
@@ -140,21 +324,54 @@ class Api:
         save_cfg()
         return True
 
-    def connect(self, url):
-        if not reachable(url, timeout=3):
-            return {"ok": False, "error": "Can't reach it. Is the host running, and is Tailscale connected on both PCs?"}
-        cfg["last"] = url
+    def connect(self, key):
+        h = find_host(key)
+        if not h:
+            return {"ok": False, "error": "Unknown host."}
+        url = resolve_host(h)
+        if not url or not reachable(url, timeout=3):
+            why = ("Is the host app running, and is Tailscale connected on both PCs?" if h.get("ts")
+                   else "Is the host app running?")
+            return {"ok": False, "error": f"Can't reach {h.get('name')}. {why}"}
+        cfg["last"] = key
         save_cfg()
-        window.set_title(f"Remote Desktop: {host_name(url)}")
+        window.set_title(f"Remote Desktop: {h.get('name')}")
         window.load_url(url)
         return {"ok": True}
 
     def show_launcher(self):
+        if CAPTURE:
+            CAPTURE.set(False)
         window.set_title("Remote Desktop")
         window.load_html(LAUNCHER_HTML)
         return True
 
-    # used by the remote page
+    # --- updates -------------------------------------------------------------------------
+    def check_update(self):
+        repo, token = update_settings()
+        try:
+            info = check_latest(repo, token)
+        except UpdateError as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "newer": info["newer"], "version": info["version"], "current": __version__,
+                "url": info["url"], "frozen": FROZEN}
+
+    def install_update(self):
+        repo, token = update_settings()
+        try:
+            info = check_latest(repo, token)
+        except UpdateError as e:
+            return {"ok": False, "error": str(e)}
+        if not info["newer"]:
+            return {"ok": False, "error": "Already up to date."}
+        return install_update(info, token)
+
+    # --- used by the remote page ---------------------------------------------------------
+    def set_capture(self, on):
+        if CAPTURE:
+            CAPTURE.set(on)
+        return bool(CAPTURE and CAPTURE.captured)
+
     def get_clipboard(self):
         try:
             return pyperclip.paste()
@@ -176,52 +393,79 @@ class Api:
 LAUNCHER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>Remote Desktop</title>
 <style>
 html,body{margin:0;height:100%;background:#0e0f12;color:#e6e6e6;font:14px 'Segoe UI',system-ui,sans-serif}
-.wrap{max-width:560px;margin:0 auto;padding:48px 24px}
-h1{font-size:20px;font-weight:600;margin:0 0 4px}.sub{color:#8b8f98;font-size:12px;margin-bottom:24px}
-.host{display:flex;align-items:center;gap:12px;background:#17191e;border:1px solid #262930;border-radius:8px;padding:12px 14px;margin-bottom:8px}
-.host:hover{border-color:#3a3f49}
+.wrap{max-width:600px;margin:0 auto;padding:40px 24px 60px}
+.top{display:flex;align-items:flex-end;gap:12px;margin-bottom:22px}
+h1{font-size:20px;font-weight:600;margin:0}.sub{color:#8b8f98;font-size:12px;margin-top:4px}
+h2{font-size:12px;font-weight:600;color:#8b8f98;text-transform:uppercase;letter-spacing:.06em;margin:26px 0 8px}
+.row{display:flex;align-items:center;gap:12px;background:#17191e;border:1px solid #262930;border-radius:8px;padding:11px 14px;margin-bottom:8px}
+.row:hover{border-color:#3a3f49}
 .dot{width:10px;height:10px;border-radius:50%;background:#555;flex:none}.dot.up{background:#3c6}.dot.down{background:#c44}
-.meta{flex:1;min-width:0}.name{font-weight:600}.url{color:#8b8f98;font-size:12px;overflow:hidden;text-overflow:ellipsis}
-button{font:inherit;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;background:#2f5fd0;color:#fff}
-button:hover{background:#3b6be0}button.x{background:transparent;color:#777;padding:6px 8px}button.x:hover{color:#f66;background:#2a1c1c}
-button:disabled{opacity:.6;cursor:default}
-.err{color:#ff7b7b;font-size:12px;margin:4px 2px 0;min-height:16px}
-.add{display:flex;gap:8px;margin-top:22px}
+.meta{flex:1;min-width:0}.name{font-weight:600}.detail{color:#8b8f98;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{color:#777;font-weight:400;font-size:11px;margin-left:6px}
+button{font:inherit;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;background:#2f5fd0;color:#fff;white-space:nowrap}
+button:hover{background:#3b6be0}button.ghost{background:#22252b;color:#ddd}button.ghost:hover{background:#2c3038}
+button.x{background:transparent;color:#777;padding:6px 8px}button.x:hover{color:#f66;background:#2a1c1c}
+button:disabled{opacity:.55;cursor:default}
+.msg{font-size:12px;margin:6px 2px 0;min-height:16px}.err{color:#ff7b7b}.ok{color:#7bd88f}
+.add{display:flex;gap:8px}
 input[type=text]{flex:1;min-width:0;background:#0e0f12;color:#fff;border:1px solid #30333a;border-radius:6px;padding:8px 10px;font:inherit;outline:none}
 input[type=text]:focus{border-color:#4f8cff}
 label.chk{display:flex;gap:8px;align-items:center;color:#9aa0aa;font-size:13px;margin-top:18px;cursor:pointer}
-.empty{color:#777;padding:18px 0}
-.ver{position:fixed;bottom:10px;right:14px;color:#444;font-size:11px}
+.empty{color:#777;padding:10px 2px}
+.foot{display:flex;align-items:center;gap:10px;margin-top:28px;color:#666;font-size:12px}
+.hint{color:#666;font-size:12px;margin-top:6px}
 </style></head><body><div class="wrap">
-<h1>Remote Desktop</h1><div class="sub">Pick a host to connect to.</div>
-<div id="list"></div><div class="err" id="err"></div>
+<div class="top"><div style="flex:1"><h1>Remote Desktop</h1><div class="sub">Pick a host to connect to.</div></div>
+<button class="ghost" id="tsb">Find on Tailscale</button></div>
+<div id="list"></div><div class="msg err" id="err"></div>
+<div id="tsbox" style="display:none"><h2>Devices on your Tailscale network</h2><div id="tslist"></div>
+<div class="hint">Green = the host app is running on it (port 8080). Hosts are saved by device name, so a changed IP doesn't matter.</div></div>
+<h2>Add manually</h2>
 <div class="add"><input type="text" id="name" placeholder="Name (optional)" style="flex:0.6">
-<input type="text" id="url" placeholder="PC-TAILSCALE-IP:8080"><button id="addb">Add</button></div>
+<input type="text" id="url" placeholder="device-name:8080 or IP:8080"><button id="addb">Add</button></div>
 <label class="chk"><input type="checkbox" id="auto"> Connect to the last host automatically when the app opens</label>
-</div><div class="ver" id="ver"></div>
+<div class="foot"><span id="ver"></span><button class="ghost" id="upd">Check for updates</button><span id="updmsg" class="msg"></span></div>
+</div>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let api = null;
+let api = null, state = null;
 async function render() {
-  const s = await api.get_state();
-  $('auto').checked = s.auto; $('ver').textContent = 'v' + s.version;
+  state = await api.get_state();
+  $('auto').checked = state.auto; $('ver').textContent = 'v' + state.version;
+  if (!state.tailscale) { $('tsb').disabled = true; $('tsb').title = 'Tailscale CLI not found'; }
   const list = $('list'); list.innerHTML = '';
-  if (!s.hosts.length) list.innerHTML = '<div class="empty">No hosts yet. Add one below.</div>';
-  s.hosts.forEach((h) => {
-    const row = document.createElement('div'); row.className = 'host';
-    row.innerHTML = `<span class="dot"></span><div class="meta"><div class="name">${esc(h.name)}${h.url === s.last ? ' <span style="color:#666;font-weight:400;font-size:11px">last used</span>' : ''}</div>
-      <div class="url">${esc(h.url)}</div></div><button class="go">Connect</button><button class="x" title="Remove">&#10005;</button>`;
+  if (!state.hosts.length) list.innerHTML = '<div class="empty">No hosts yet. Use <b>Find on Tailscale</b> or add one below.</div>';
+  state.hosts.forEach((h) => {
+    const row = document.createElement('div'); row.className = 'row';
+    row.innerHTML = `<span class="dot"></span><div class="meta"><div class="name">${esc(h.name)}${h.key === state.last ? '<span class="tag">last used</span>' : ''}</div>
+      <div class="detail">${esc(h.detail)}</div></div><button class="go">Connect</button><button class="x" title="Remove">&#10005;</button>`;
     row.querySelector('.go').onclick = async (e) => {
       e.target.disabled = true; e.target.textContent = 'Connecting...'; $('err').textContent = '';
-      const r = await api.connect(h.url);
+      const r = await api.connect(h.key);
       if (!r.ok) { $('err').textContent = r.error; e.target.disabled = false; e.target.textContent = 'Connect'; }
     };
-    row.querySelector('.x').onclick = async () => { await api.remove_host(h.url); render(); };
+    row.querySelector('.x').onclick = async () => { await api.remove_host(h.key); render(); };
     row.ondblclick = (e) => { if (e.target.tagName !== 'BUTTON') row.querySelector('.go').click(); };
     list.appendChild(row);
-    api.ping(h.url).then((up) => { row.querySelector('.dot').classList.add(up ? 'up' : 'down'); });
+    api.ping(h.key).then((up) => { row.querySelector('.dot').classList.add(up ? 'up' : 'down'); });
+  });
+}
+async function findTs() {
+  $('tsbox').style.display = 'block'; const box = $('tslist');
+  box.innerHTML = '<div class="empty">Asking Tailscale...</div>';
+  const devs = await api.ts_devices();
+  box.innerHTML = devs.length ? '' : '<div class="empty">No other devices found. Is Tailscale signed in?</div>';
+  devs.forEach((d) => {
+    const row = document.createElement('div'); row.className = 'row';
+    row.innerHTML = `<span class="dot"></span><div class="meta"><div class="name">${esc(d.name)}</div>
+      <div class="detail">${d.online ? 'online' : 'offline'}${d.os ? ' &middot; ' + esc(d.os) : ''}</div></div>
+      <button class="${d.added ? 'ghost' : ''}" ${d.added ? 'disabled' : ''}>${d.added ? 'Added' : 'Add'}</button>`;
+    row.querySelector('button').onclick = async (e) => { await api.add_ts_host(d.name, 8080); e.target.textContent = 'Added'; e.target.disabled = true; render(); };
+    box.appendChild(row);
+    if (d.online) api.ts_probe(d.name, 8080).then((up) => row.querySelector('.dot').classList.add(up ? 'up' : 'down'));
+    else row.querySelector('.dot').classList.add('down');
   });
 }
 async function add() {
@@ -229,34 +473,68 @@ async function add() {
   if (!r.ok) { $('err').textContent = r.error; return; }
   $('name').value = ''; $('url').value = ''; $('err').textContent = ''; render();
 }
+async function checkUpdate() {
+  const m = $('updmsg'), b = $('upd'); m.className = 'msg'; m.textContent = 'Checking...'; b.disabled = true;
+  const r = await api.check_update(); b.disabled = false;
+  if (!r.ok) { m.className = 'msg err'; m.textContent = r.error; return; }
+  if (!r.newer) { m.className = 'msg ok'; m.textContent = `Up to date (v${r.current})`; return; }
+  m.className = 'msg'; m.innerHTML = `v${esc(r.version)} available. `;
+  const go = document.createElement('button'); go.textContent = r.frozen ? 'Update now' : 'Open release page'; m.appendChild(go);
+  go.onclick = async () => {
+    go.disabled = true; go.textContent = 'Downloading, verifying, testing...';
+    const res = await api.install_update();
+    if (res.ok) { m.className = 'msg ok'; m.textContent = 'Updated, restarting...'; }
+    else { m.className = 'msg err'; m.textContent = res.error; }
+  };
+}
 $('addb').onclick = add;
 $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
 $('auto').onchange = (e) => api.set_auto(e.target.checked);
-function boot() { api = window.pywebview.api; render(); }
+$('tsb').onclick = findTs;
+$('upd').onclick = checkUpdate;
+async function boot() {
+  api = window.pywebview.api; await render();
+  if (!state.hosts.length && state.tailscale) findTs();
+}
 if (window.pywebview && window.pywebview.api && window.pywebview.api.get_state) boot();
 else window.addEventListener('pywebviewready', boot);
 </script></body></html>"""
 
 
 def main():
-    global window, cfg
+    global window, cfg, CAPTURE
+    post_update = "--post-update" in sys.argv
+    argv = [a for a in sys.argv[1:] if a != "--post-update"]
     cfg = load_cfg()
     WEB_STORAGE.mkdir(parents=True, exist_ok=True)
 
-    direct = normalise_url(sys.argv[1]) if len(sys.argv) > 1 else None
+    direct = None
+    if argv:
+        u = normalise_url(argv[0])
+        if u:
+            direct = {"name": urlparse(u).hostname, "url": u}
+
     window = webview.create_window(
         "Remote Desktop", html=LAUNCHER_HTML, js_api=Api(), width=cfg["width"], height=cfg["height"],
         min_size=(640, 420), background_color="#0e0f12", text_select=False)
 
     def on_start():
+        global CAPTURE
+        CAPTURE = KeyCapture()
         if cfg.get("maximized"):
             try:
                 window.maximize()
             except Exception:
                 pass
-        target = direct or (cfg.get("last") if cfg.get("auto_connect") else None)
-        if target and reachable(target):
-            Api().connect(target)
+        if post_update:
+            mark_ready(DATA)
+        if FROZEN:
+            threading.Thread(target=cleanup_old_versions, args=(Path(sys.executable),), daemon=True).start()
+        if direct and reachable(direct["url"]):
+            window.load_url(direct["url"])
+            return
+        if cfg.get("auto_connect") and cfg.get("last"):
+            Api().connect(cfg["last"])
 
     start_kw = {"private_mode": False, "storage_path": str(WEB_STORAGE)}
     if sys.platform == "win32":

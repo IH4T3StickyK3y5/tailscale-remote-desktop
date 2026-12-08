@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-remote_host.py - lightweight single-file remote desktop host for Windows 11 over Tailscale.
+remote_host.py - lightweight remote desktop host for Windows 11 over Tailscale.
 
-  Host:    gaming-pc  (PC-TAILSCALE-IP)
-  Client:  laptop    (LAPTOP-TAILSCALE-IP)  -> http://PC-TAILSCALE-IP:8080  (or remote_client.py)
+The host finds its own Tailscale IP at runtime (via the tailscale CLI); nothing is hard-coded.
+Needs rd_common.py next to it.
 
-pip install fastapi uvicorn websockets mss pillow pyperclip
+pip install fastapi uvicorn websockets mss pillow pyperclip pystray
 
 Usage:
   python remote_host.py                     # bind 0.0.0.0:8080 (allowlist still applies)
   python remote_host.py --bind tailscale    # bind only the Tailscale IP (falls back to 0.0.0.0 if absent)
-  python remote_host.py --bind 192.168.1.20 --port 9000
+  python remote_host.py --bind <ip> --port 9000
   python remote_host.py --pin 482913        # override + save PIN
   python remote_host.py --tray              # system tray app (default when built as RemoteHost.exe)
 
 Config + log: %APPDATA%/RemoteDesktopHost/  (an old config next to this file is migrated once)
-  pin, allowed (IPs/CIDRs), fps presets, tailscale_ip, low_priority ...
+  pin, allowed (IPs/CIDRs), allowed_devices (Tailscale names), fps presets, local_priority ...
 """
 from __future__ import annotations
 
@@ -36,13 +36,13 @@ import secrets
 import shutil
 import socket
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))  # PyInstaller exe
-__version__ = "1.1.0"
 
 # PyInstaller --windowed: no console, sys.stdout/err are None and break print()/uvicorn/logging
 if sys.stdout is None or sys.stderr is None:
@@ -76,17 +76,23 @@ except ImportError as _e:  # pragma: no cover
     print(f"[!] Missing dependency: {_e.name}\n    Run: {PIP_CMD}")
     sys.exit(1)
 
+from rd_common import (GITHUB_REPO, SCANCODES, VK_FALLBACK, LowLevelHook, UpdateError, __version__,  # noqa: E402
+                       check_latest, cleanup_old_versions, download_asset, launch, mark_ready, self_test,
+                       swap_back, swap_in, tailscale_lookup_ip, tailscale_peers, tailscale_self, wait_ready)
+
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "remote_host_config.json"
 LOG_PATH = APP_DIR / "remote_host.log"
+DATA_DIR = APP_DIR
 COOKIE = "rd_session"
 
 DEFAULT_CONFIG = {
-    "pin": None,                       # generated on first run (6 digits). Longer passphrases are fine.
+    "pin": None,                       # generated on first run (8 digits). Longer passphrases are fine.
     "bind": "0.0.0.0",                 # "0.0.0.0", "tailscale", or an explicit IP
     "port": 8080,
-    "tailscale_ip": "PC-TAILSCALE-IP",
-    "allowed": ["127.0.0.1", "::1", "100.64.0.0/10"],  # [] = allow everyone. Tighten to "LAPTOP-TAILSCALE-IP".
+    "tailscale_ip": "auto",            # "auto" = ask Tailscale; only set an IP if the CLI isn't available
+    "allowed": ["127.0.0.1", "::1", "100.64.0.0/10"],  # IPs/CIDRs. [] = allow everyone
+    "allowed_devices": [],             # Tailscale device names allowed to connect. [] = any device on your tailnet
     "session_days": 30,
     "eco_fps": 3,
     "normal_fps": 25,
@@ -95,6 +101,12 @@ DEFAULT_CONFIG = {
     "default_scale": 0.75,
     "default_quality": 70,
     "low_priority": True,              # BELOW_NORMAL priority so Studio/Blender win CPU contention
+    "local_priority": True,            # someone using this PC's own mouse/keyboard pauses remote input
+    "local_priority_ms": 1500,         # ...for this long after their last input
+    "lock_on_disconnect": False,       # lock Windows when the viewer disconnects
+    "update_check": True,              # check GitHub for a newer release at startup
+    "github_repo": "",                 # "" = default repo
+    "github_token": "",                # only needed if the repo is private (fine-grained, read-only Contents)
     "secret": None,                    # cookie signing key, generated
 }
 
@@ -115,7 +127,7 @@ def load_config() -> dict:
             print(f"[!] Could not parse {CONFIG_PATH.name} ({e}). Using defaults; NOT overwriting your file.")
     changed = not CONFIG_PATH.exists()
     if not cfg.get("pin"):
-        cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
+        cfg["pin"] = f"{secrets.randbelow(10**8):08d}"
         changed = True
     if not cfg.get("secret"):
         cfg["secret"] = secrets.token_hex(32)
@@ -197,42 +209,6 @@ class LoginLimiter:
 # =========================================================================================
 # Win32 input (SendInput, scancodes -> layout-independent, works with Studio/Blender/games)
 # =========================================================================================
-# JS KeyboardEvent.code -> (set-1 scancode, extended?)
-SCANCODES = {
-    "Escape": (0x01, 0), "Minus": (0x0C, 0), "Equal": (0x0D, 0), "Backspace": (0x0E, 0), "Tab": (0x0F, 0),
-    "BracketLeft": (0x1A, 0), "BracketRight": (0x1B, 0), "Enter": (0x1C, 0), "ControlLeft": (0x1D, 0),
-    "Semicolon": (0x27, 0), "Quote": (0x28, 0), "Backquote": (0x29, 0), "ShiftLeft": (0x2A, 0),
-    "Backslash": (0x2B, 0), "Comma": (0x33, 0), "Period": (0x34, 0), "Slash": (0x35, 0),
-    "ShiftRight": (0x36, 0), "NumpadMultiply": (0x37, 0), "AltLeft": (0x38, 0), "Space": (0x39, 0),
-    "CapsLock": (0x3A, 0), "NumLock": (0x45, 0), "ScrollLock": (0x46, 0),
-    "Numpad7": (0x47, 0), "Numpad8": (0x48, 0), "Numpad9": (0x49, 0), "NumpadSubtract": (0x4A, 0),
-    "Numpad4": (0x4B, 0), "Numpad5": (0x4C, 0), "Numpad6": (0x4D, 0), "NumpadAdd": (0x4E, 0),
-    "Numpad1": (0x4F, 0), "Numpad2": (0x50, 0), "Numpad3": (0x51, 0), "Numpad0": (0x52, 0),
-    "NumpadDecimal": (0x53, 0), "IntlBackslash": (0x56, 0), "F11": (0x57, 0), "F12": (0x58, 0),
-    # extended (E0 prefix)
-    "NumpadEnter": (0x1C, 1), "ControlRight": (0x1D, 1), "NumpadDivide": (0x35, 1), "PrintScreen": (0x37, 1),
-    "AltRight": (0x38, 1), "Home": (0x47, 1), "ArrowUp": (0x48, 1), "PageUp": (0x49, 1),
-    "ArrowLeft": (0x4B, 1), "ArrowRight": (0x4D, 1), "End": (0x4F, 1), "ArrowDown": (0x50, 1),
-    "PageDown": (0x51, 1), "Insert": (0x52, 1), "Delete": (0x53, 1),
-    "MetaLeft": (0x5B, 1), "MetaRight": (0x5C, 1), "ContextMenu": (0x5D, 1),
-}
-for _i, _c in enumerate("1234567890"):
-    SCANCODES[f"Digit{_c}"] = (0x02 + _i, 0)
-for _row, _start in (("QWERTYUIOP", 0x10), ("ASDFGHJKL", 0x1E), ("ZXCVBNM", 0x2C)):
-    for _i, _c in enumerate(_row):
-        SCANCODES[f"Key{_c}"] = (_start + _i, 0)
-for _i in range(10):
-    SCANCODES[f"F{_i + 1}"] = (0x3B + _i, 0)
-
-# Keys with no sane scancode path -> virtual-key fallback
-VK_FALLBACK = {
-    "Pause": 0x13, "AudioVolumeMute": 0xAD, "AudioVolumeDown": 0xAE, "AudioVolumeUp": 0xAF,
-    "MediaTrackNext": 0xB0, "MediaTrackPrevious": 0xB1, "MediaStop": 0xB2, "MediaPlayPause": 0xB3,
-}
-for _i in range(13, 25):
-    VK_FALLBACK[f"F{_i}"] = 0x70 + _i - 1
-
-
 class _NoInput:
     """Non-Windows stub so the module imports/tests on other OSes."""
 
@@ -298,7 +274,10 @@ if IS_WIN:
             self._send(inp)
             return True
 
+        last_move = (0, 0, 0.0)
+
         def move(self, x: int, y: int):
+            self.last_move = (int(x), int(y), time.monotonic())
             _user32.SetCursorPos(int(x), int(y))
 
         def button(self, b: int, down: bool):
@@ -411,6 +390,48 @@ class Capturer:
 # =========================================================================================
 # Streaming session (one active viewer; a new login takes over the old one)
 # =========================================================================================
+class LocalInputWatcher:
+    """Detects someone physically using this PC (non-injected input) while a stream is open.
+    Hooks are only installed during a session, so games/apps see zero overhead otherwise."""
+
+    def __init__(self):
+        self.last_local = float("-inf")
+        self._hook: LowLevelHook | None = None
+        self._users = 0
+        self._lock = threading.Lock()
+
+    def _cb(self, kind, msg, info):
+        if info["injected"]:
+            return False
+        if kind == "m" and msg == 0x0200:  # WM_MOUSEMOVE: ignore echoes of our own SetCursorPos
+            lx, ly, lt = getattr(INPUT, "last_move", (0, 0, 0.0))
+            if abs(info["x"] - lx) <= 1 and abs(info["y"] - ly) <= 1 and time.monotonic() - lt < 0.5:
+                return False
+        self.last_local = time.monotonic()
+        return False
+
+    def acquire(self):
+        with self._lock:
+            self._users += 1
+            if self._users == 1 and IS_WIN:
+                self._hook = LowLevelHook(keyboard=True, mouse=True, callback=self._cb)
+                if not self._hook.start():
+                    log.warning("Local-input hook unavailable; local priority disabled this session")
+
+    def release(self):
+        with self._lock:
+            self._users = max(0, self._users - 1)
+            if self._users == 0 and self._hook:
+                self._hook.stop()
+                self._hook = None
+
+    def active(self, hold_s: float) -> bool:
+        return time.monotonic() - self.last_local < hold_s
+
+
+WATCHER = LocalInputWatcher()
+
+
 class Session:
     def __init__(self, ws: WebSocket, cfg: dict, ip: str):
         self.ws, self.cfg, self.ip = ws, cfg, ip
@@ -430,6 +451,8 @@ class Session:
         self.mons: list[dict] = []
         self.cap = Capturer()
         self.closed = False
+        self.name = ip
+        self.local_on = False
 
     # --- helpers ----------------------------------------------------------------------
     def fps(self) -> float:
@@ -480,8 +503,18 @@ class Session:
         self.wake.set()
 
     # --- inbound ----------------------------------------------------------------------
+    def local_blocked(self) -> bool:
+        if not self.cfg.get("local_priority") or not IS_WIN:
+            return False
+        on = WATCHER.active(self.cfg.get("local_priority_ms", 1500) / 1000)
+        if on and not self.local_on:
+            self.release_all()  # don't leave the remote's Shift/Ctrl held under the local user
+        return on
+
     async def handle(self, msg: dict):
         t = msg.get("t")
+        if t in ("mm", "md", "wh", "kd") and self.local_blocked():
+            return  # the person at the PC wins; ups ("mu"/"ku") still go through so nothing sticks
         if t in ("mm", "md", "mu", "wh", "kd", "ku"):
             self.last_input = time.monotonic()
             if self.mode == "auto":
@@ -580,6 +613,10 @@ class Session:
                     if frame:
                         self.inflight.append(time.monotonic())
                         await self.ws.send_bytes(frame)
+                lb = self.local_blocked()
+                if lb != self.local_on:
+                    self.local_on = lb
+                    await self.send_json({"t": "local", "v": lb})
                 cur = INPUT.cursor()
                 if cur != last_cur:
                     last_cur = cur
@@ -592,6 +629,15 @@ class Session:
             self.wake.clear()
 
     async def run(self):
+        if self.cfg.get("local_priority"):
+            WATCHER.acquire()
+        try:
+            await self._run()
+        finally:
+            if self.cfg.get("local_priority"):
+                WATCHER.release()
+
+    async def _run(self):
         await self.send_info()
         await self.send_json({"t": "mon", "monitor": self.monitor, **self.mon()})
         rd = asyncio.create_task(self.reader())
@@ -619,13 +665,34 @@ def create_app(cfg: dict) -> FastAPI:
     def client_ip(conn) -> str:
         return conn.client.host if conn.client else ""
 
+    def device_ok(ip: str) -> bool:
+        """allowed_devices: only these Tailscale device names may connect (looked up live, so IP changes are fine)."""
+        names = {d.lower() for d in cfg.get("allowed_devices") or []}
+        if not names or ip in ("127.0.0.1", "::1"):
+            return True
+        node = tailscale_lookup_ip(ip) or tailscale_lookup_ip(ip, max_age=3)
+        return bool(node) and node["name"].lower() in names
+
+    def who(ip: str) -> str:
+        if ip in ("127.0.0.1", "::1"):
+            return "this PC"
+        node = tailscale_lookup_ip(ip, max_age=60)
+        return f"{node['name']} ({ip})" if node else ip
+
+    async def permitted(ip: str) -> bool:
+        return allow.ok(ip) and await asyncio.to_thread(device_ok, ip)
+
     @app.middleware("http")
     async def ip_guard(request: Request, call_next):
         ip = client_ip(request)
-        if not allow.ok(ip):
+        if not await permitted(ip):
             log.warning("BLOCKED http %s %s", ip, request.url.path)
             return PlainTextResponse("Forbidden", status_code=403)
-        return await call_next(request)
+        resp = await call_next(request)
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        return resp
 
     @app.get("/")
     async def index(request: Request):
@@ -649,10 +716,10 @@ def create_app(cfg: dict) -> FastAPI:
             pin = ""
         if not hmac.compare_digest(pin.encode(), cfg["pin"].encode()):
             limiter.fail(ip)
-            log.warning("LOGIN FAIL from %s", ip)
+            log.warning("LOGIN FAIL from %s", await asyncio.to_thread(who, ip))
             return JSONResponse({"ok": False, "error": "Wrong PIN."}, 401)
         limiter.success(ip)
-        log.info("LOGIN OK from %s", ip)
+        log.info("LOGIN OK from %s", await asyncio.to_thread(who, ip))
         resp = JSONResponse({"ok": True})
         resp.set_cookie(COOKIE, make_token(cfg), max_age=cfg["session_days"] * 86400,
                         httponly=True, samesite="strict", path="/")
@@ -671,7 +738,7 @@ def create_app(cfg: dict) -> FastAPI:
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
         ip = client_ip(ws)
-        if not allow.ok(ip):
+        if not await permitted(ip):
             log.warning("BLOCKED ws %s", ip)
             await ws.close(code=1008)
             return
@@ -698,9 +765,10 @@ def create_app(cfg: dict) -> FastAPI:
             except Exception:
                 pass
         sess = Session(ws, cfg, ip)
+        sess.name = await asyncio.to_thread(who, ip)
         state["active"] = sess
-        log.info("STREAM open  %s", ip)
-        fire("open", ip)
+        log.info("STREAM open  %s", sess.name)
+        fire("open", sess.name)
         try:
             await sess.run()
         except WebSocketDisconnect:
@@ -708,10 +776,13 @@ def create_app(cfg: dict) -> FastAPI:
         except Exception as e:
             log.warning("stream error %s: %s", ip, e)
         finally:
-            if state["active"] is sess:
+            ended = state["active"] is sess
+            if ended:
                 state["active"] = None
-            log.info("STREAM close %s", ip)
-            fire("close", ip)
+            log.info("STREAM close %s", sess.name)
+            fire("close", sess.name)
+            if ended and cfg.get("lock_on_disconnect") and IS_WIN:
+                ctypes.windll.user32.LockWorkStation()
             try:
                 await ws.close()
             except Exception:
@@ -762,11 +833,11 @@ def can_bind(ip: str, port: int) -> bool:
 def resolve_paths() -> None:
     """Config/log live in %APPDATA%\\RemoteDesktopHost so the PIN survives moving/re-downloading the app.
     A config sitting next to the script/exe (older versions) is migrated once."""
-    global CONFIG_PATH, LOG_PATH
+    global CONFIG_PATH, LOG_PATH, DATA_DIR
     here = Path(sys.executable).parent if FROZEN else APP_DIR
     data = Path(os.environ.get("APPDATA") or str(here)) / "RemoteDesktopHost"
     data.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH, LOG_PATH = data / "remote_host_config.json", data / "remote_host.log"
+    CONFIG_PATH, LOG_PATH, DATA_DIR = data / "remote_host_config.json", data / "remote_host.log", data
     legacy = here / "remote_host_config.json"
     if not CONFIG_PATH.exists() and legacy.exists():
         shutil.copy2(legacy, CONFIG_PATH)
@@ -790,7 +861,8 @@ def message_box(text: str, error: bool = False) -> None:
 _MUTEX = None
 
 
-def single_instance() -> bool:
+def single_instance(wait_s: float = 0) -> bool:
+    """Named mutex. wait_s > 0 (after an update) waits for the old version to let go."""
     global _MUTEX
     if not IS_WIN:
         return True
@@ -798,8 +870,24 @@ def single_instance() -> bool:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     k32.CreateMutexW.restype = wintypes.HANDLE
-    _MUTEX = k32.CreateMutexW(None, False, "Local\\RemoteDesktopHost_singleton")
-    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    t0 = time.time()
+    while True:
+        _MUTEX = k32.CreateMutexW(None, False, "Local\\RemoteDesktopHost_singleton")
+        if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+            return True
+        k32.CloseHandle(_MUTEX)
+        _MUTEX = None
+        if time.time() - t0 >= wait_s:
+            return False
+        time.sleep(0.25)
+
+
+def release_instance() -> None:
+    global _MUTEX
+    if IS_WIN and _MUTEX:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_MUTEX))
+        _MUTEX = None
 
 
 # --- Start with Windows (HKCU Run key, no admin needed) ----------------------------------
@@ -863,6 +951,25 @@ def tray_image(status: str, size: int = 64):
     return img
 
 
+RUNTIME: dict = {"ts_ip": None, "ts_name": None}
+
+
+def public_url(port: int) -> str:
+    return f"http://{RUNTIME['ts_ip'] or '127.0.0.1'}:{port}"
+
+
+def detect_tailscale(cfg) -> tuple[str | None, str | None]:
+    """(ip, device name) of this PC on Tailscale. Asks the tailscale CLI, falls back to a 100.64/10 interface."""
+    me = tailscale_self(max_age=0)
+    if me and me["ip"]:
+        return me["ip"], me["name"]
+    for i in local_ipv4s():
+        if ipaddress.ip_address(i) in ipaddress.ip_network("100.64.0.0/10"):
+            return i, None
+    v = cfg.get("tailscale_ip")
+    return (v if v and v != "auto" else None), None
+
+
 def prepare(args) -> tuple[dict, str, int]:
     cfg = load_config()
     if args.pin:
@@ -870,8 +977,13 @@ def prepare(args) -> tuple[dict, str, int]:
         save_config(cfg)
     port = args.port or int(cfg["port"])
     bind = args.bind or cfg["bind"]
+    RUNTIME["ts_ip"], RUNTIME["ts_name"] = detect_tailscale(cfg)
     if bind == "tailscale":
-        bind = cfg["tailscale_ip"]
+        bind = RUNTIME["ts_ip"] or "0.0.0.0"
+    if getattr(args, "post_update", False):  # old version may still be releasing the port
+        t0 = time.time()
+        while not can_bind(bind if bind != "0.0.0.0" else "0.0.0.0", port) and time.time() - t0 < 15:
+            time.sleep(0.25)
     if bind not in ("0.0.0.0", "127.0.0.1") and not can_bind(bind, port):
         log.warning("Can't bind %s:%s (Tailscale down / IP changed?). Falling back to 0.0.0.0", bind, port)
         bind = "0.0.0.0"
@@ -895,15 +1007,17 @@ def run_console(args) -> int:
     ips = local_ipv4s()
     ts_ips = [i for i in ips if ipaddress.ip_address(i) in ipaddress.ip_network("100.64.0.0/10")]
     print(f"\n  Remote host v{__version__} running  (Ctrl+C to stop)")
-    print(f"    Tailscale : http://{cfg['tailscale_ip']}:{port}")
-    if cfg["tailscale_ip"] not in ips and ips:
-        print(f"    [!] {cfg['tailscale_ip']} not found on this machine. Tailscale IPs seen: {ts_ips or 'none'}")
+    if RUNTIME["ts_ip"]:
+        print(f"    Tailscale : {public_url(port)}   ({RUNTIME['ts_name'] or 'this PC'})")
+    else:
+        print(f"    [!] Tailscale not detected (not installed/running?). Tailscale IPs seen: {ts_ips or 'none'}")
     for i in ips:
-        if i != cfg["tailscale_ip"] and bind == "0.0.0.0":
+        if i != RUNTIME["ts_ip"] and bind == "0.0.0.0":
             print(f"    Other     : http://{i}:{port}")
     print(f"    Bound to  : {bind}:{port}")
     print(f"    PIN       : {cfg['pin']}")
-    print(f"    Allowed   : {', '.join(cfg['allowed']) or 'EVERYONE'}")
+    print(f"    Allowed   : {', '.join(cfg['allowed']) or 'EVERYONE'}"
+          + (f"  + devices: {', '.join(cfg['allowed_devices'])}" if cfg.get("allowed_devices") else ""))
     print(f"    Config    : {CONFIG_PATH}")
     print(f"    Log       : {LOG_PATH}\n")
     if not IS_WIN:
@@ -915,8 +1029,17 @@ def run_console(args) -> int:
 # =========================================================================================
 # Tray mode (default for RemoteHost.exe)
 # =========================================================================================
+def ask_yes_no(text: str) -> bool:
+    if not IS_WIN:
+        return False
+    return ctypes.windll.user32.MessageBoxW(None, text, "Remote Host", 0x04 | 0x20 | 0x40000) == 6  # IDYES
+
+
+def update_settings(cfg) -> tuple[str, str | None]:
+    return (cfg.get("github_repo") or GITHUB_REPO), (cfg.get("github_token") or None)
+
+
 def run_tray(args) -> int:
-    import threading
     import webbrowser
 
     try:
@@ -928,43 +1051,58 @@ def run_tray(args) -> int:
     cfg, bind, port = prepare(args)
     app = create_app(cfg)
     st = app.state.rd
-    server = make_server(app, bind, port)
-    th = threading.Thread(target=server.run, name="uvicorn", daemon=True)
-    th.start()
-    t0 = time.time()
-    while not server.started and th.is_alive() and time.time() - t0 < 10:
-        time.sleep(0.05)
-    if not server.started:
+    srv: dict = {}
+
+    def start_server() -> bool:
+        srv["server"] = make_server(app, bind, port)
+        srv["th"] = threading.Thread(target=srv["server"].run, name="uvicorn", daemon=True)
+        srv["th"].start()
+        t0 = time.time()
+        while not srv["server"].started and srv["th"].is_alive() and time.time() - t0 < 15:
+            time.sleep(0.05)
+        return bool(srv["server"].started)
+
+    def stop_server():
+        st["kick"](1012)
+        srv["server"].should_exit = True
+        srv["th"].join(timeout=6)
+
+    if not start_server():
         message_box(f"Remote Host couldn't start on {bind}:{port}.\n\nIs port {port} already in use "
                     f"(another copy, or StartRemoteHost.bat)?\n\nLog: {LOG_PATH}", error=True)
         return 1
 
-    url = f"http://{cfg['tailscale_ip']}:{port}"
+    url = public_url(port)
     log.info("Tray host v%s on %s:%s (%s)", __version__, bind, port, url)
+    busy = {"update": False}
 
     def status_key():
         return "paused" if not st["enabled"] else ("live" if st["active"] else "idle")
 
     def status_text(_=None):
+        if busy["update"]:
+            return "Updating..."
         if not st["enabled"]:
             return "Paused: not accepting connections"
         if st["active"]:
-            return f"Streaming to {st['active'].ip}"
+            return f"Streaming to {st['active'].name}"
         return "Idle: waiting for a connection"
 
+    def notify(text):
+        try:
+            icon.notify(text, "Remote Host")
+        except Exception:
+            pass
+
     def refresh():
-        k = status_key()
-        icon.icon = tray_image(k)
-        icon.title = f"Remote Host: {status_text()}"
+        icon.icon = tray_image(status_key())
+        icon.title = f"Remote Host: {status_text()}"[:127]
         icon.update_menu()
 
-    def on_event(kind, ip):
+    def on_event(kind, who):
         refresh()
         if kind == "open":
-            try:
-                icon.notify(f"{ip} connected and is viewing this PC.", "Remote Host")
-            except Exception:
-                pass
+            notify(f"{who} connected and is viewing this PC.")
 
     st["on_event"] = on_event
 
@@ -974,6 +1112,16 @@ def run_tray(args) -> int:
         except Exception:
             pass
 
+    def toggle_cfg(key, after=None):
+        def _t(_icon, _item):
+            cfg[key] = not cfg.get(key)
+            save_config(cfg)
+            log.info("%s -> %s (tray)", key, cfg[key])
+            if after:
+                after()
+            refresh()
+        return _t
+
     def toggle_enabled(_icon, _item):
         st["enabled"] = not st["enabled"]
         if not st["enabled"]:
@@ -982,16 +1130,13 @@ def run_tray(args) -> int:
         refresh()
 
     def new_pin(_icon, _item):
-        cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
+        cfg["pin"] = f"{secrets.randbelow(10**8):08d}"
         save_config(cfg)
         st["kick"](4401)  # PIN is in the cookie key -> every session is now logged out
         log.info("PIN changed from tray")
         copy(cfg["pin"])
         refresh()
-        try:
-            icon.notify(f"New PIN {cfg['pin']} (copied). All clients logged out.", "Remote Host")
-        except Exception:
-            pass
+        notify(f"New PIN {cfg['pin']} (copied). All clients logged out.")
 
     def toggle_autostart(_icon, _item):
         try:
@@ -1006,13 +1151,138 @@ def run_tray(args) -> int:
         except Exception as e:
             message_box(f"Couldn't open {p}:\n{e}", error=True)
 
+    # --- allowed Tailscale devices ------------------------------------------------------
+    def set_devices(names):
+        cfg["allowed_devices"] = sorted(set(names), key=str.lower)
+        save_config(cfg)
+        log.info("allowed_devices -> %s", cfg["allowed_devices"] or "any tailnet device")
+        cur = st["active"]
+        if cur and cfg["allowed_devices"] and not any(cur.name.lower().startswith(n.lower() + " ")
+                                                      for n in cfg["allowed_devices"]):
+            st["kick"](4001)
+        refresh()
+
+    def device_items():
+        items = [Item("Any device on my Tailscale network", lambda: set_devices([]),
+                      checked=lambda _: not cfg.get("allowed_devices"), radio=True), Menu.SEPARATOR]
+        peers = tailscale_peers(max_age=10)
+        if not peers:
+            items.append(Item("(Tailscale not found or no other devices)", None, enabled=False))
+        # pystray only accepts actions taking 0-2 args, so build closures instead of default-arg lambdas
+        def toggler(n):
+            def _toggle():
+                cur = set(cfg.get("allowed_devices") or [])
+                hit = next((d for d in cur if d.lower() == n.lower()), None)
+                set_devices(cur - {hit} if hit else cur | {n})
+            return _toggle
+
+        def checker(n):
+            return lambda _item: n.lower() in {d.lower() for d in cfg.get("allowed_devices") or []}
+
+        for p in peers:
+            label = f"{p['name']}  {'(online)' if p['online'] else '(offline)'}{'  ' + p['os'] if p['os'] else ''}"
+            items.append(Item(label, toggler(p["name"]), checked=checker(p["name"])))
+        seen = {p["name"].lower() for p in peers}
+        for d in cfg.get("allowed_devices") or []:  # allowed but not currently in the tailnet list
+            if d.lower() not in seen:
+                items.append(Item(f"{d}  (not seen)", toggler(d), checked=checker(d)))
+        return items
+
+    # --- updates --------------------------------------------------------------------------
+    def check_updates(manual: bool):
+        def work():
+            if busy["update"]:
+                return
+            repo, token = update_settings(cfg)
+            try:
+                info = check_latest(repo, token)
+            except UpdateError as e:
+                if manual:
+                    message_box(f"Couldn't check for updates:\n\n{e}", error=True)
+                else:
+                    log.info("update check failed: %s", e)
+                return
+            if not info["newer"]:
+                if manual:
+                    message_box(f"You're up to date (v{__version__}).")
+                return
+            if not manual:
+                notify(f"Update available: v{info['version']}. Right-click the tray icon > Check for updates.")
+                return
+            if not FROZEN:
+                if ask_yes_no(f"v{info['version']} is available (you have v{__version__}).\n\n"
+                              "You're running from source, so update with git pull or the release zip.\n\n"
+                              "Open the release page?"):
+                    webbrowser.open(info["url"])
+                return
+            if ask_yes_no(f"Update Remote Host v{__version__} -> v{info['version']}?\n\n"
+                          "The current viewer is disconnected for a few seconds. The new version is verified "
+                          "and tested first, and if it doesn't start, the update rolls back automatically."):
+                install_update(info, token)
+        threading.Thread(target=work, daemon=True, name="update").start()
+
+    def install_update(info, token):
+        exe = Path(sys.executable)
+        new = exe.with_name(exe.stem + ".new" + exe.suffix)
+        busy["update"] = True
+        refresh()
+        try:
+            notify(f"Downloading v{info['version']}...")
+            download_asset(info, "RemoteHost.exe", new, token)
+            self_test(new, info["version"])
+        except (UpdateError, OSError) as e:
+            new.unlink(missing_ok=True)
+            busy["update"] = False
+            refresh()
+            log.warning("update aborted before install: %s", e)
+            message_box(f"Update cancelled, nothing was changed:\n\n{e}", error=True)
+            return
+        log.info("Installing v%s", info["version"])
+        stop_server()
+        release_instance()
+        backup = None
+        try:
+            backup = swap_in(exe, new)
+            proc = launch(exe, ["--post-update"])
+            if wait_ready(DATA_DIR, proc, info["version"]):
+                log.info("Update to v%s succeeded; exiting old version", info["version"])
+                busy["done"] = True
+                icon.stop()
+                return
+            log.warning("New version didn't report ready; rolling back")
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            time.sleep(1)
+            swap_back(exe, backup)
+            backup = None
+            err = "The new version didn't start properly."
+        except Exception as e:  # swap failed
+            log.exception("update install failed")
+            err = str(e)
+            if backup is not None:
+                try:
+                    swap_back(exe, backup)
+                except OSError:
+                    pass
+        single_instance(wait_s=5)
+        ok = start_server()
+        busy["update"] = False
+        refresh()
+        message_box(f"Update failed and was rolled back to v{__version__}.\n\n{err}"
+                    + ("" if ok else f"\n\n[!] The server couldn't restart. Quit and reopen Remote Host."), error=True)
+
     def quit_app(_icon, _item):
         icon.stop()
 
     Item, Menu = pystray.MenuItem, pystray.Menu
+    ts_line = f"Tailscale: {RUNTIME['ts_name'] or 'this PC'} ({RUNTIME['ts_ip']})" if RUNTIME["ts_ip"] \
+        else "Tailscale: not detected"
     menu = Menu(
         Item(lambda _: f"Remote Host v{__version__}", None, enabled=False),
         Item(status_text, None, enabled=False),
+        Item(ts_line, None, enabled=False),
         Menu.SEPARATOR,
         Item(lambda _: f"Copy PIN  ({cfg['pin']})", lambda: copy(cfg["pin"])),
         Item(f"Copy URL  ({url})", lambda: copy(url), default=True),
@@ -1020,8 +1290,15 @@ def run_tray(args) -> int:
         Menu.SEPARATOR,
         Item("Accept connections", toggle_enabled, checked=lambda _: st["enabled"]),
         Item("Disconnect current viewer", lambda: st["kick"](4001), enabled=lambda _: st["active"] is not None),
+        Item("Allowed devices", Menu(device_items)),
+        Menu.SEPARATOR,
+        Item("Pause remote input while I use this PC", toggle_cfg("local_priority"),
+             checked=lambda _: bool(cfg.get("local_priority"))),
+        Item("Lock this PC when the viewer disconnects", toggle_cfg("lock_on_disconnect"),
+             checked=lambda _: bool(cfg.get("lock_on_disconnect"))),
         Item("Start with Windows", toggle_autostart, checked=lambda _: bool(autostart_get())),
         Menu.SEPARATOR,
+        Item("Check for updates...", lambda: check_updates(True), enabled=lambda _: not busy["update"]),
         Item("Open locally (test)", lambda: webbrowser.open(f"http://127.0.0.1:{port}")),
         Item("Open config file", lambda: open_path(CONFIG_PATH)),
         Item("Open log", lambda: open_path(LOG_PATH)),
@@ -1029,14 +1306,36 @@ def run_tray(args) -> int:
         Item("Quit", quit_app),
     )
     icon = pystray.Icon("RemoteDesktopHost", tray_image("idle"), "Remote Host: idle", menu)
-    icon.run()  # blocks until Quit
 
-    st["enabled"] = False
-    st["kick"](1001)
-    server.should_exit = True
-    th.join(timeout=4)
+    def setup(_icon):
+        _icon.visible = True
+        if getattr(args, "post_update", False):
+            mark_ready(DATA_DIR)
+            notify(f"Updated to v{__version__}.")
+        if FROZEN:
+            threading.Thread(target=cleanup_old_versions, args=(Path(sys.executable),), daemon=True).start()
+        if cfg.get("update_check") and not getattr(args, "post_update", False):
+            threading.Timer(20, lambda: check_updates(False)).start()
+
+    icon.run(setup=setup)  # blocks until Quit (or a successful update)
+
+    if not busy.get("done"):
+        st["enabled"] = False
+        stop_server()
     logging.shutdown()
     os._exit(0)
+
+
+def run_selftest(out: str) -> int:
+    """Used by the updater: prove this build starts and has every module it needs."""
+    import uvicorn.protocols.websockets.websockets_sansio_impl  # noqa: F401
+    if IS_WIN:
+        import pystray  # noqa: F401
+    with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+        _ = sct.monitors
+    Image.new("RGB", (2, 2)).save(io.BytesIO(), "JPEG")
+    Path(out).write_text(__version__, "utf-8")
+    return 0
 
 
 def main():
@@ -1047,12 +1346,16 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--tray", action="store_true", help="run as a system tray app (default for the .exe)")
     mode.add_argument("--console", action="store_true", help="run in the console (default for the script)")
+    ap.add_argument("--selftest", metavar="FILE", help=argparse.SUPPRESS)
+    ap.add_argument("--post-update", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.selftest:
+        return run_selftest(args.selftest)
     tray = args.tray or (FROZEN and not args.console)
 
     resolve_paths()
     setup_logging(console=not tray)
-    if not single_instance():
+    if not single_instance(wait_s=20 if args.post_update else 0):
         msg = "Remote Host is already running (check the system tray)."
         message_box(msg) if tray else print(f"[!] {msg}")
         return 1
@@ -1127,6 +1430,8 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #msg button{margin:10px 4px 0;padding:6px 14px;background:#2f5fd0;color:#fff;border:0;border-radius:5px;cursor:pointer;font:inherit}
 #msg button.alt{background:#33373f}
 #bar button.danger:hover{background:#7a2626;border-color:#a33}
+.badge{display:none;padding:2px 8px;border-radius:4px;font-weight:600}
+#localBadge{background:#7a5a12;color:#ffe9b0}#capBadge{background:#2f5fd0;color:#fff;cursor:pointer}
 #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#2b2e35;padding:6px 12px;border-radius:6px;opacity:0;transition:opacity .2s;pointer-events:none}
 </style></head><body>
 <div id="bar">
@@ -1139,6 +1444,7 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
   <label>Monitor <select id="monitor"></select></label>
   <div class="sep"></div>
   <button id="ctl" title="Toggle input control (view-only when off)">Control</button>
+  <button id="cap" title="Send ALL keys (Win, Alt+Tab, Ctrl+Esc...) to the remote PC. Release with Left Ctrl + Left Alt" style="display:none">Capture keys</button>
   <div class="sep"></div>
   <button id="push" title="Laptop clipboard -> desktop">Clip &#8594;</button>
   <button id="pull" title="Desktop clipboard -> laptop">&#8592; Clip</button>
@@ -1148,6 +1454,8 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
   <button id="hide" title="Hide toolbar">&#9650;</button>
   <div class="sep"></div>
   <button id="disc" class="danger" title="End the session (host stops capturing)">Disconnect</button>
+  <span id="capBadge" class="badge" title="Click or press Left Ctrl + Left Alt to release">&#9000; Keys captured &middot; L-Ctrl+L-Alt releases</span>
+  <span id="localBadge" class="badge" title="Someone is using the PC's own mouse/keyboard">&#9995; Local user active: your input is paused</span>
   <span id="stat">connecting...</span>
 </div>
 <button id="show" title="Show toolbar">&#9660;</button>
@@ -1159,7 +1467,7 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 'use strict';
 const $ = (id) => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d', {alpha: false});
-const S = { ws: null, mon: null, frame: null, cursor: null, control: true, autoclip: true,
+const S = { ws: null, mon: null, frame: null, cursor: null, control: true, autoclip: true, captured: false,
   connected: false, retry: 0, noReconnect: false, frames: 0, bytes: 0, lastStat: performance.now(),
   pendingMove: null, overCanvas: false, wheelX: 0, wheelY: 0, chain: Promise.resolve(), decode: Promise.resolve() };
 
@@ -1195,11 +1503,14 @@ function connect() {
     else if (m.t === 'mon') { S.mon = m; $('monitor').value = m.monitor; }
     else if (m.t === 'cur') { S.cursor = m; if (!S.overCanvas) draw(); }
     else if (m.t === 'clip') onClip(m);
+    else if (m.t === 'local') { $('localBadge').style.display = m.v ? 'inline-block' : 'none'; }
     else if (m.t === 'clip_set_ok') toast(m.ok ? `Sent ${m.n} chars to desktop clipboard` : 'Desktop clipboard busy - retry');
   };
   ws.onclose = (ev) => {
     if (ws !== S.ws) return;  // stale socket from before a manual reconnect
-    S.connected = false; $('dot').style.background = '#c33';
+    S.connected = false;
+    if (S.captured) setCapture(false);
+    $('localBadge').style.display = 'none'; $('dot').style.background = '#c33';
     releaseLocal();
     if (ev.code === 4401) { location.replace('/login'); return; }
     if (ev.code === 4001) { S.noReconnect = true; showMsg('Disconnected by the host.' + navBtns('Reconnect')); return; }
@@ -1211,7 +1522,7 @@ function connect() {
   };
 }
 function disconnect() {
-  S.noReconnect = true; releaseAll();
+  S.noReconnect = true; releaseAll(); setCapture(false);
   if (S.ws) { try { S.ws.close(1000, 'user'); } catch (e) {} }
   $('stat').textContent = 'disconnected';
   showMsg('Disconnected.' + navBtns('Reconnect'));
@@ -1299,6 +1610,7 @@ cv.addEventListener('pointerenter', () => { S.overCanvas = true; draw(); });
 cv.addEventListener('pointerleave', () => { S.overCanvas = false; draw(); });
 cv.addEventListener('pointerdown', (e) => {
   cv.focus(); if (!S.control) return;
+  if (!S.captured && canCapture()) setCapture(true);
   e.preventDefault(); cv.setPointerCapture(e.pointerId);
   S.pendingMove = null; send({t: 'md', b: e.button, ...norm(e)});
 });
@@ -1315,27 +1627,52 @@ cv.addEventListener('auxclick', (e) => e.preventDefault());
 // ---------- keyboard ----------
 const down = new Set();
 function isUi(t) { return t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON') && t !== cv; }
-window.addEventListener('keydown', (e) => {
-  if (!S.control || !S.connected || isUi(e.target)) return;
-  e.preventDefault(); e.stopPropagation();
-  const code = e.code; if (!code) return;
-  // Auto clip: Ctrl+V pushes laptop clipboard to desktop BEFORE the keystroke lands
-  if (S.autoclip && code === 'KeyV' && e.ctrlKey && !e.repeat && canAutoRead()) {
+const ctrlHeld = () => down.has('ControlLeft') || down.has('ControlRight');
+function keyDown(code, ctrl, repeat) {
+  // Auto clip: Ctrl+V pushes this device's clipboard to the host BEFORE the keystroke lands
+  if (S.autoclip && code === 'KeyV' && ctrl && !repeat && canAutoRead()) {
     S.chain = S.chain.then(async () => { const t = await readLocalClip(); if (t != null) rawSend({t: 'clip_set', text: t, quiet: true}); });
   }
   down.add(code); send({t: 'kd', c: code});
+}
+function keyUp(code, ctrl) {
+  down.delete(code); send({t: 'ku', c: code});
+  if (S.autoclip && (code === 'KeyC' || code === 'KeyX') && ctrl && hasLocalWrite()) setTimeout(() => send({t: 'clip_get', auto: true}), 400);
+}
+window.addEventListener('keydown', (e) => {
+  if (!S.control || !S.connected || isUi(e.target)) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.code) keyDown(e.code, e.ctrlKey, e.repeat);
 }, true);
 window.addEventListener('keyup', (e) => {
   if (!S.control || isUi(e.target)) return;
   e.preventDefault(); e.stopPropagation();
-  const code = e.code; if (!code) return;
-  down.delete(code); send({t: 'ku', c: code});
-  if (S.autoclip && (code === 'KeyC' || code === 'KeyX') && e.ctrlKey && hasLocalWrite()) setTimeout(() => send({t: 'clip_get', auto: true}), 400);
+  if (e.code) keyUp(e.code, e.ctrlKey);
 }, true);
+
+// Key capture (desktop app only): the app's low-level hook swallows Win, Alt+Tab etc. and feeds them here.
+const canCapture = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.set_capture);
+function setCapture(on) {
+  if (!canCapture()) return;
+  if (on && (!S.control || !S.connected)) return;
+  window.pywebview.api.set_capture(!!on);
+}
+window.rdCaptureChanged = (on) => {
+  S.captured = !!on;
+  $('capBadge').style.display = on ? 'inline-block' : 'none';
+  $('cap').classList.toggle('on', !!on);
+  if (!on) releaseAll();
+};
+window.rdKeys = (list) => {
+  if (!S.control || !S.connected) return;
+  for (const [code, isDown] of list) {
+    if (isDown) keyDown(code, ctrlHeld(), down.has(code)); else keyUp(code, ctrlHeld());
+  }
+};
 function hasLocalWrite() { return hasPyApi() || !!(window.isSecureContext && navigator.clipboard); }
 function releaseLocal() { down.clear(); }
 function releaseAll() { if (down.size) { down.clear(); } rawSend({t: 'release_all'}); }
-window.addEventListener('blur', releaseAll);
+window.addEventListener('blur', () => { releaseAll(); if (S.captured) setCapture(false); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { releaseAll(); rawSend({t: 'pause', v: true}); }   // minimised = zero capture cost
   else rawSend({t: 'pause', v: false});
@@ -1347,7 +1684,9 @@ $('scale').onchange = (e) => { send({t: 'set', scale: parseFloat(e.target.value)
 $('quality').oninput = (e) => { $('qv').textContent = e.target.value; };
 $('quality').onchange = (e) => { send({t: 'set', quality: parseInt(e.target.value)}); cv.focus(); };
 $('monitor').onchange = (e) => { send({t: 'set', monitor: parseInt(e.target.value)}); cv.focus(); };
-function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); if (!on) releaseAll(); }
+function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); if (!on) { releaseAll(); setCapture(false); } }
+$('cap').onclick = () => { setCapture(!S.captured); cv.focus(); };
+$('capBadge').onclick = () => setCapture(false);
 $('ctl').onclick = () => { setControl(!S.control); cv.focus(); };
 function setAutoclip(on) { S.autoclip = on; $('autoclip').classList.toggle('on', on); }
 $('autoclip').onclick = () => { setAutoclip(!S.autoclip); if (S.autoclip && !canAutoRead()) toast('Auto clip needs the desktop app or the Edge app launcher'); cv.focus(); };
@@ -1381,7 +1720,9 @@ $('fs').onclick = async () => {
   setTimeout(fit, 150);
 };
 
-window.addEventListener('pywebviewready', () => { setAutoclip(true); });
+function appReady() { setAutoclip(true); if (canCapture()) $('cap').style.display = ''; }
+window.addEventListener('pywebviewready', appReady);
+if (window.pywebview && window.pywebview.api) appReady();
 setControl(true); setAutoclip(canAutoRead());
 connect(); cv.focus();
 </script></body></html>"""
