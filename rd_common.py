@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 GITHUB_REPO = "IH4T3StickyK3y5/tailscale-remote-desktop"
 IS_WIN = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))

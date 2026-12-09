@@ -50,6 +50,8 @@ def test_kbps_and_cmd():
     assert "ddagrab=output_idx=1:framerate=30:draw_mouse=0:dup_frames=0" in cmd, "frames only on screen changes"
     assert "-f flv" in cmd and "mp4" not in cmd, "FLV writes each frame immediately; MP4 held them (frozen picture)"
     assert "-tune ull" in cmd and "-flvflags no_duration_filesize" in cmd and cmd.endswith("pipe:1")
+    assert "-forced-idr 1" in cmd, "NVENC's forced keyframes must be IDR, or a client that falls behind never recovers"
+    assert "-forced_idr 1" in " ".join(V.build_cmd("ffmpeg", "h264_qsv", 0, 30, 8000))
 
 
 def test_probe_without_ffmpeg():

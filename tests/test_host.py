@@ -228,7 +228,7 @@ def test_video_session_pipeline(cfg, monkeypatch):
         vs = started[0]
         vs.on_event(("init", b"\x01\x64\x00\x2a\xff\xe1", "avc1.64002A", 1920, 1080))
         vs.on_event(("frame", True, b"KEY"))
-        for i in range(10):
+        for i in range(14):
             vs.on_event(("frame", False, b"D%d" % i))
         vs.on_event(("frame", True, b"KEY2"))
         await asyncio.sleep(0.1)
@@ -237,7 +237,8 @@ def test_video_session_pipeline(cfg, monkeypatch):
         assert any('"t":"video"' in m and '"on":true' in m for m in txt)
         bins = [m for m in ws.out if isinstance(m, bytes)]
         assert bins[0] == b"\x01KEY"
-        assert b"\x01KEY2" in bins and len(bins) == 1 + 7 + 1, "no acks -> after 8 in flight, deltas dropped until the next keyframe"
+        assert b"\x01KEY2" in bins and len(bins) == 1 + R.VIDEO_MAX_INFLIGHT - 1 + 1, \
+            "no acks -> once the limit is in flight, deltas are dropped until the next keyframe"
         # quality change restarts ffmpeg with a new bitrate; mode eco lowers fps
         await s.handle({"t": "set", "mode": "eco"})
         assert vs.stopped and "framerate=3" in " ".join(started[-1].cmd)
@@ -259,4 +260,53 @@ def test_video_session_pipeline(cfg, monkeypatch):
         s.closed = True
         await s.video_stop()
         s.cap.close()
+    run(go())
+
+
+def test_video_recovers_without_encoder_keyframes(cfg, monkeypatch):
+    """v1.3-1.4.0 froze: NVENC's forced keyframes weren't IDR, so after the client fell behind the host waited
+    for a keyframe forever. Now it restarts the stream (which starts on an IDR), and a capture interruption
+    mid-session restarts instead of dropping to JPEG."""
+    started = []
+
+    class FakeVS:
+        def __init__(self, cmd, on_event):
+            self.cmd, self.on_event, self.stopped = cmd, on_event, False
+            started.append(self)
+
+        def start(self):
+            return self
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(R, "VideoStream", FakeVS)
+    monkeypatch.setattr(R, "VIDEO_KEY_WAIT", 0.2)
+    R.RUNTIME["video"] = {"ok": True, "encoder": "h264_nvenc", "ffmpeg": "ffmpeg"}
+
+    async def go():
+        ws = FakeWS()
+        s = R.Session(ws, dict(cfg, local_priority=False), "x")
+        await s.send_info()
+        await s.handle({"t": "caps", "h264": True})
+        vs = started[-1]
+        vs.on_event(("frame", True, b"KEY"))
+        for i in range(R.VIDEO_MAX_INFLIGHT + 3):  # client never acks -> falls behind
+            vs.on_event(("frame", False, b"D"))
+        await asyncio.sleep(0.05)
+        assert s.v_drop and len(started) == 1
+        await asyncio.sleep(0.3)  # encoder never sends a keyframe...
+        vs.on_event(("frame", False, b"D"))
+        await asyncio.sleep(0.05)
+        assert vs.stopped and len(started) == 2 and s.video is started[1], "...so the stream restarts"
+        assert not s.v_drop and not s.inflight
+        # capture lost after the stream had been running a while -> restart, not JPEG
+        vs2 = started[1]
+        s.v_started -= 10
+        vs2.on_event(("exit", 0, ["Error during demuxing: Generic error in an external library"], False))
+        await asyncio.sleep(0.7)
+        assert len(started) == 3 and s.video is started[2] and s.client_h264
+        assert not any('"t":"vfail"' in m for m in ws.out if isinstance(m, str))
+        s.closed = True
+        await s.video_stop()
     run(go())

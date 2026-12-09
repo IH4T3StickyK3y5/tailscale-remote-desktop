@@ -440,6 +440,10 @@ class LocalInputWatcher:
 WATCHER = LocalInputWatcher()
 
 
+VIDEO_MAX_INFLIGHT = 12   # unacked frames before the host skips to a keyframe (~0.4 s at 30 fps)
+VIDEO_KEY_WAIT = 1.0      # ...and if no keyframe arrives this long after that, restart the stream
+
+
 class Session:
     def __init__(self, ws: WebSocket, cfg: dict, ip: str):
         self.ws, self.cfg, self.ip = ws, cfg, ip
@@ -467,7 +471,10 @@ class Session:
         self.video: VideoStream | None = None
         self.video_task: asyncio.Task | None = None
         self.v_drop = False
+        self.v_drop_since = 0.0
         self.last_keyreq = 0.0
+        self.v_started = 0.0
+        self.v_recoveries: collections.deque = collections.deque(maxlen=4)
 
     # --- helpers ----------------------------------------------------------------------
     def fps(self) -> float:
@@ -564,6 +571,7 @@ class Session:
             await self.video_failed(f"couldn't start ffmpeg: {e}")
             return
         self.video, self.v_drop = vs, False
+        self.v_started = time.monotonic()
         self.inflight.clear()
         self.video_task = asyncio.create_task(self.video_pump(vs, q))
         log.info("H.264 %s monitor %s @ %s fps, %s kbps", v["encoder"], mon, fps, kbps)
@@ -584,16 +592,38 @@ class Session:
                     self.inflight.popleft()
                 if key:
                     self.v_drop = False
-                elif self.v_drop or len(self.inflight) >= 8:
-                    self.v_drop = True  # client is behind: skip to the next keyframe (<= 2 s away)
+                elif self.v_drop or len(self.inflight) >= VIDEO_MAX_INFLIGHT:
+                    # Client is behind: skip to the next keyframe. Never wait on the encoder for one: if none
+                    # comes soon (an encoder that ignores forced IDRs froze v1.3-1.4.0), restart the stream,
+                    # which always begins with one.
+                    if not self.v_drop:
+                        self.v_drop, self.v_drop_since = True, now
+                    elif now - self.v_drop_since > VIDEO_KEY_WAIT and now - self.last_keyreq > 1.0:
+                        self.last_keyreq = now
+                        log.info("No keyframe %.1f s after the client fell behind: restarting the stream",
+                                 now - self.v_drop_since)
+                        await self.video_restart()
+                        return
                     continue
                 self.inflight.append(now)
                 await self.send_bytes(bytes([1 if key else 0]) + ev[2])
             elif ev[0] == "exit":
                 if not ev[3] and vs is self.video:
+                    why = f"ffmpeg stopped ({ev[1]}): {ev[2][-1] if ev[2] else 'no details'}"
+                    now = time.monotonic()
+                    # Capture is lost briefly on UAC prompts, lock screen, display mode changes: if the stream
+                    # had been running fine, start it again instead of dropping to JPEG for the session.
+                    recent = [t for t in self.v_recoveries if now - t < 60]
+                    if now - self.v_started > 5 and len(recent) < 3 and not self.closed:
+                        self.v_recoveries.append(now)
+                        log.info("H.264 capture interrupted, restarting: %s", why)
+                        await asyncio.sleep(0.5)
+                        await self.video_restart()
+                        await self.send_video_status()
+                        return
                     self.video = None
                     self.video_task = None
-                    await self.video_failed(f"ffmpeg stopped ({ev[1]}): {ev[2][-1] if ev[2] else 'no details'}")
+                    await self.video_failed(why)
                 return
 
     async def video_failed(self, why: str):

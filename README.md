@@ -9,7 +9,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
   window: picks the PC by its Tailscale name        finds its own Tailscale IP
 ```
 
-> **Current version: v1.4.0**: **one app** for both sides. Every PC runs `RemoteDesktop.exe`; turn hosting on for the PCs you want to reach. Also fixes in-app updates rolling back on v1.3.2/v1.3.3.
+> **Current version: v1.4.1**: fixes the frozen H.264 picture at its root (the GPU encoder wasn't making restartable keyframes). v1.4.0 made it **one app** for both sides: every PC runs `RemoteDesktop.exe`; turn hosting on for the PCs you want to reach.
 
 ---
 
@@ -220,7 +220,7 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 | Video says **JPEG (No hardware H.264 encoder worked)** | Update your GPU driver. Check the log for each encoder's error. Older GPUs (pre-2014) may lack H.264 encode |
 | Status shows **JPEG** in a browser | Expected: browsers only allow H.264 decoding on HTTPS or localhost. Use RemoteClient.exe or the Edge launcher |
 | H.264 shows the wrong monitor | Set `ddagrab_output_map` in the config (see above) |
-| Picture stuck while input still works, `0 KB/s` (H.264) | Fixed in v1.3.3. **Update the host**: the fix is on the PC side. Workaround on older versions: **View ▾ → Video → JPEG** |
+| Picture stuck while input still works, `0 KB/s` (H.264) | Fixed in v1.4.1. **Update the host**: the fix is on the PC side. Still happening? Run `tools\video_test.bat` on the host and open an issue with its `summary.txt` |
 | Picture freezes for a moment, then jumps | The link or decoder fell behind, so the host skipped to the next keyframe (≤ 2 s). Lower **Q** or use Eco |
 | "Tailscale: not detected" in the tray | Tailscale isn't running or signed in on the PC. The host still works, but can't name devices |
 | **Find on Tailscale** is greyed out | The Tailscale CLI wasn't found on the laptop. Install Tailscale, or add the host manually |

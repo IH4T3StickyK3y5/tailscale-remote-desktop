@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.4.1
+**Fixed: the frozen H.264 picture (the actual root cause)**
+- When the laptop falls behind (a busy link, a video playing at full bitrate), the host skips frames until the next keyframe so the picture can catch up cleanly.
+- NVENC was asked for a keyframe every 2 seconds, but it made ordinary I-frames instead of the IDR frames a decoder can restart from, so after the first one a "next keyframe" never came. The host waited forever: FFmpeg kept running, nothing was sent, and the picture froze at `0 KB/s`.
+- Confirmed from a capture on the affected PC: 298 frames, one IDR at the start, and the forced frames at 2 s, 4 s, 6 s and 8 s were all plain I-frames.
+- The encoder now makes real IDR frames (`-forced-idr` for NVENC, `forced_idr` for Quick Sync). As a safety net, if no keyframe arrives within 1 s of falling behind, the host restarts the stream, which always starts with one. AMD AMF relies on that safety net.
+- The host now waits a little longer (12 frames instead of 8) before skipping, so short hiccups no longer cause a skip.
+- Earlier "fixes" (v1.3.1 header, v1.3.3 FLV) were real issues but not this one. The test suite used a software encoder that does make IDR frames, which is why it never showed up there.
+
+**Fixed: video dropping to JPEG after "Error during demuxing"**
+- Windows briefly interrupts screen capture on UAC prompts, the lock screen and display changes. If the stream had been running, the host now restarts it (up to 3 times a minute) instead of falling back to JPEG for the rest of the session.
+
+**New: `tools/video_test.bat`**, a 50-second diagnostic that checks screen capture and the GPU encoder on the host.
+
 ## v1.4.0
 **One app: `RemoteDesktop.exe`**
 - Host and client are now one exe. Every PC runs the same file; the first start asks whether other devices may connect to this PC.

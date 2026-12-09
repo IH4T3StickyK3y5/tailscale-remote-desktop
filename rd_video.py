@@ -404,10 +404,11 @@ def build_cmd(ffmpeg: str, encoder: str, output_idx: int = 0, fps: int = 30, kbp
     rate = [f"-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.5)}k", "-bufsize", f"{kbps}k"]
     enc = {
         "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-                       "-rc", "vbr", *rate, "-profile:v", "high"],
+                       "-rc", "vbr", *rate, "-profile:v", "high",
+                       "-forced-idr", "1"],  # without this NVENC's forced keyframes are plain I-frames, not IDR
         "h264_amf": ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "vbr_peak", *rate],
         "h264_qsv": ["-vf", "hwmap=derive_device=qsv,format=qsv", "-c:v", "h264_qsv", "-preset", "veryfast",
-                     "-look_ahead", "0", "-async_depth", "1", *rate],
+                     "-look_ahead", "0", "-async_depth", "1", "-forced_idr", "1", *rate],
         "libx264": ([] if source else ["-vf", "hwdownload,format=bgra"])
                    + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", *rate],
     }[encoder]
