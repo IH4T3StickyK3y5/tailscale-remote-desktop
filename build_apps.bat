@@ -1,15 +1,14 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-rem Builds portable RemoteHost.exe and RemoteClient.exe (+ SHA256SUMS.txt) into .\dist
-rem rd_common.py must be next to remote_host.py / remote_client.py (PyInstaller bundles it automatically).
-rem   build_apps.bat            both
-rem   build_apps.bat host       host only
-rem   build_apps.bat client     client only
-rem To build with a specific Python:  set BUILD_PY=py -3.12   (then run this script)
+rem Builds the portable app into .\dist:
+rem   RemoteDesktop.exe   the one app (host + client)
+rem   RemoteHost.exe      identical copy  - lets v1.3.x host updaters install v1.4+
+rem   RemoteClient.exe    identical copy  - lets v1.3.x client updaters install v1.4+
+rem   SHA256SUMS.txt      the in-app updater verifies downloads with it
+rem Upload all four to the release.
+rem To build with a specific Python:  set BUILD_PY=py -3.13   (then run this script)
 
-set "WHAT=%~1"
-if "%WHAT%"=="" set "WHAT=all"
 set "PY="
 if defined BUILD_PY set "PY=%BUILD_PY%"
 if not defined PY ( where py >nul 2>nul && set "PY=py -3" )
@@ -29,31 +28,37 @@ if errorlevel 1 (
   )
 )
 
-if /i "%WHAT%"=="client" goto client
-
-:host
 echo.
-echo === Building RemoteHost.exe ===
-%PY% -m pip install --upgrade pyinstaller pystray fastapi uvicorn websockets mss pillow pyperclip || goto fail
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteHost --icon assets\host.ico ^
+echo === Installing build dependencies ===
+%PY% -m pip install --upgrade pyinstaller pystray fastapi uvicorn websockets mss pillow pyperclip pywebview || goto depfail
+
+echo.
+echo === Building RemoteDesktop.exe ===
+if exist dist rmdir /s /q dist
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteDesktop --icon assets\host.ico ^
   --collect-submodules uvicorn --collect-submodules websockets --hidden-import pystray._win32 ^
-  remote_host.py || goto fail
-if /i "%WHAT%"=="host" goto done
+  --hidden-import remote_host --hidden-import remote_client ^
+  remote_desktop.py || goto fail
 
-:client
-echo.
-echo === Building RemoteClient.exe ===
-%PY% -m pip install --upgrade pyinstaller pywebview pyperclip || goto clientfail
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteClient --icon assets\client.ico ^
-  remote_client.py || goto clientfail
-goto done
+copy /y dist\RemoteDesktop.exe dist\RemoteHost.exe >nul || goto fail
+copy /y dist\RemoteDesktop.exe dist\RemoteClient.exe >nul || goto fail
 
-:clientfail
 echo.
-echo [!] Client build failed. pywebview depends on pythonnet, which can lag behind the newest Python.
-echo     Install Python 3.12 or 3.13 from python.org, then run these two lines:
-echo         set BUILD_PY=py -3.12
-echo         build_apps.bat client
+echo Writing dist\SHA256SUMS.txt
+powershell -NoProfile -Command "Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii dist\SHA256SUMS.txt"
+type dist\SHA256SUMS.txt
+echo.
+echo Done. Upload all 4 files in %~dp0dist to the release.
+explorer "%~dp0dist"
+pause
+exit /b 0
+
+:depfail
+echo.
+echo [!] pip install failed. pywebview depends on pythonnet, which can lag behind the newest Python.
+echo     If that's the cause, install an older Python from python.org and run:
+echo         set BUILD_PY=py -3.13
+echo         build_apps.bat
 pause
 exit /b 1
 
@@ -62,13 +67,3 @@ echo.
 echo [!] Build failed - see the output above.
 pause
 exit /b 1
-
-:done
-echo.
-echo Writing dist\SHA256SUMS.txt (attach it to the release: the in-app updater verifies downloads with it)
-powershell -NoProfile -Command "Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii dist\SHA256SUMS.txt"
-type dist\SHA256SUMS.txt
-echo.
-echo Done. Apps are in %~dp0dist
-explorer "%~dp0dist"
-pause

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.3.3"
+__version__ = "1.4.0"
 GITHUB_REPO = "IH4T3StickyK3y5/tailscale-remote-desktop"
 IS_WIN = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -422,18 +423,58 @@ def ready_flag(app_data: Path) -> Path:
     return app_data / "update_ready.txt"
 
 
-def mark_ready(app_data: Path) -> None:
-    ready_flag(app_data).write_text(f"{os.getpid()} {__version__}", "utf-8")
+def _parent_image_is_own_exe() -> bool:
+    """True when this process is the real app under PyInstaller's one-file launcher (same exe, parent process)."""
+    if not (FROZEN and IS_WIN):
+        return False
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                   ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k32.OpenProcess(0x1000, False, os.getppid())  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return False
+            return os.path.normcase(os.path.abspath(buf.value)) == os.path.normcase(os.path.abspath(sys.executable))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
 
 
-def wait_ready(app_data: Path, proc: subprocess.Popen, version: str, timeout: float = 45) -> bool:
+def ready_id() -> int:
+    """The process id the LAUNCHING updater knows. With a clean environment PyInstaller starts the exe as two
+    processes (launcher -> real app); the updater only knows the launcher's pid, which is our parent."""
+    return os.getppid() if _parent_image_is_own_exe() else os.getpid()
+
+
+def new_token() -> str:
+    return secrets.token_hex(8)
+
+
+def mark_ready(app_data: Path, token: str | None = None) -> None:
+    """'<id> <version>': id = the token from a v1.4+ updater, else the pid an older updater is waiting for."""
+    ready_flag(app_data).write_text(f"{token or ready_id()} {__version__}", "utf-8")
+
+
+def wait_ready(app_data: Path, proc: subprocess.Popen, version: str, timeout: float = 45,
+               token: str | None = None) -> bool:
     flag = ready_flag(app_data)
+    ok_ids = {str(proc.pid)} | ({token} if token else set())
     t0 = time.time()
     while time.time() - t0 < timeout:
         if flag.exists():
             try:
-                pid, ver = flag.read_text("utf-8").split()
-                if int(pid) == proc.pid and ver == version:
+                rid, ver = flag.read_text("utf-8").split()
+                if rid in ok_ids and ver == version:
                     flag.unlink(missing_ok=True)
                     return True
             except (ValueError, OSError):
@@ -463,6 +504,72 @@ def launch(exe: Path, args: list[str]) -> subprocess.Popen:
     flags = 0x00000008 | 0x00000200 if IS_WIN else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     return subprocess.Popen([str(exe), *args], creationflags=flags, close_fds=True, cwd=str(exe.parent),
                             env=clean_env())
+
+
+# =========================================================================================
+# Combined app (v1.4): one RemoteDesktop.exe, host and/or client role
+# =========================================================================================
+APP_ASSET = "RemoteDesktop.exe"          # the one release file v1.4+ updates from
+LEGACY_ASSETS = {"host": "RemoteHost.exe", "client": "RemoteClient.exe"}
+APP_DIR_DATA = Path(os.environ.get("APPDATA") or str(Path.home())) / "RemoteDesktop"
+APP_CFG = APP_DIR_DATA / "app.json"
+HOST_DATA = Path(os.environ.get("APPDATA") or str(Path.home())) / "RemoteDesktopHost"
+STOP_REQUEST = "stop_request"
+
+
+def load_app() -> dict:
+    try:
+        return json.loads(APP_CFG.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_app(cfg: dict) -> None:
+    APP_DIR_DATA.mkdir(parents=True, exist_ok=True)
+    APP_CFG.write_text(json.dumps(cfg, indent=2), "utf-8")
+
+
+def update_asset(info: dict, role: str) -> str:
+    """Prefer the combined exe; fall back to the old per-role name (releases before v1.4)."""
+    return APP_ASSET if APP_ASSET in info["assets"] else LEGACY_ASSETS[role]
+
+
+def entry_script() -> Path | None:
+    here = Path(__file__).resolve().parent
+    p = here / "remote_desktop.py"
+    return p if p.exists() else None
+
+
+def spawn_role(role: str, *extra: str) -> subprocess.Popen:
+    """Start the other role (host tray / client window) as its own process."""
+    if FROZEN:
+        return launch(Path(sys.executable), [f"--{role}", *extra])
+    script = entry_script()
+    if not script:
+        raise OSError("remote_desktop.py not found next to rd_common.py")
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    return launch(pyw if pyw.exists() else py, [str(script), f"--{role}", *extra])
+
+
+def host_already_running() -> bool:
+    """Is the tray host up on this PC? Checks its single-instance mutex without creating it."""
+    if not IS_WIN:
+        return False
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.OpenMutexW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenMutexW(0x00100000, False, "Local\\RemoteDesktopHost_singleton")  # SYNCHRONIZE
+    if h:
+        k32.CloseHandle(h)
+        return True
+    return False
+
+
+def can_spawn_roles() -> bool:
+    return FROZEN or entry_script() is not None
 
 
 class BackgroundQueue:

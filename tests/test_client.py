@@ -180,7 +180,7 @@ def _client_update(monkeypatch, tmp_path, ready):
     monkeypatch.setattr(CL, "self_test", lambda n, v: None)
     killed = []
     monkeypatch.setattr(CL, "launch", lambda e, a: SimpleNamespace(pid=1, poll=lambda: 1, kill=lambda: killed.append(1)))
-    monkeypatch.setattr(CL, "wait_ready", lambda d, p, v: ready)
+    monkeypatch.setattr(CL, "wait_ready", lambda d, p, v, token=None: ready)
     monkeypatch.setattr(CL.threading, "Timer", lambda t, f: SimpleNamespace(start=lambda: None))
     res = CL.install_update(info, None)
     shown = [js for kind, js in w.log if kind == "js"]

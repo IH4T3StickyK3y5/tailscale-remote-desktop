@@ -241,3 +241,60 @@ def test_launch_and_self_test_pass_clean_env(monkeypatch, tmp_path):
     C.self_test(exe, "9.9.9")
     got = json.loads(dump.read_text())
     assert not set(POISON) & set(got), "self-test must see the same clean environment as the real launch"
+
+
+# ---- v1.4: token handshake + compat with v1.3.2/1.3.3 updaters ----------------------------
+def test_ready_token_and_legacy_pid(tmp_path, monkeypatch):
+    import rd_common as C
+
+    class P:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    # v1.4 updater: token
+    C.mark_ready(tmp_path, "abc123")
+    assert C.wait_ready(tmp_path, P(), C.__version__, timeout=2, token="abc123")
+    # wrong token is ignored
+    C.mark_ready(tmp_path, "nope")
+    assert not C.wait_ready(tmp_path, P(), C.__version__, timeout=0.6, token="abc123")
+    # old updater (no token): we answer with the pid it launched = onefile parent when frozen
+    monkeypatch.setattr(C, "_parent_image_is_own_exe", lambda: True)
+    monkeypatch.setattr(C.os, "getppid", lambda: 4242)
+    C.mark_ready(tmp_path)
+    rid, ver = C.ready_flag(tmp_path).read_text().split()
+    assert rid == "4242" and ver == C.__version__  # still the 2-field format old readers parse
+    assert C.wait_ready(tmp_path, P(), C.__version__, timeout=2)
+    monkeypatch.setattr(C, "_parent_image_is_own_exe", lambda: False)
+    assert C.ready_id() == C.os.getpid()
+
+
+def test_update_asset_prefers_combined():
+    import rd_common as C
+    assert C.update_asset({"assets": {"RemoteDesktop.exe": {}, "RemoteHost.exe": {}}}, "host") == "RemoteDesktop.exe"
+    assert C.update_asset({"assets": {"RemoteHost.exe": {}}}, "host") == "RemoteHost.exe"
+    assert C.update_asset({"assets": {"RemoteClient.exe": {}}}, "client") == "RemoteClient.exe"
+
+
+def test_role_choice(tmp_path, monkeypatch):
+    import rd_common as C
+    import remote_desktop as D
+    monkeypatch.setattr(C, "APP_CFG", tmp_path / "app.json")
+    monkeypatch.setattr(C, "APP_DIR_DATA", tmp_path)
+    monkeypatch.setattr(D, "own_exe", lambda: Path("C:/x/RemoteDesktop.exe"))
+    monkeypatch.setattr(D, "host_already_running", lambda: False)
+    assert D.choose_role(["--host"]) == "host" and D.choose_role(["--client"]) == "client"
+    asked = []
+    monkeypatch.setattr(D, "ask_first_run", lambda: asked.append(1) or True)
+    assert D.choose_role([]) == "host" and asked == [1]
+    assert D.choose_role([]) == "host" and asked == [1]          # remembered, not asked again
+    monkeypatch.setattr(D, "host_already_running", lambda: True)
+    assert D.choose_role([]) == "client"                          # tray up -> double-click opens window
+    C.save_app({"host_enabled": False})
+    monkeypatch.setattr(D, "host_already_running", lambda: False)
+    assert D.choose_role([]) == "client"
+    monkeypatch.setattr(D, "own_exe", lambda: Path("C:/x/RemoteHost.exe"))   # installed by a v1.3 updater
+    assert D.choose_role([]) == "host"
+    monkeypatch.setattr(D, "own_exe", lambda: Path("C:/x/RemoteClient.exe"))
+    assert D.choose_role([]) == "client"

@@ -78,9 +78,10 @@ except ImportError as _e:  # pragma: no cover
     sys.exit(1)
 
 from rd_video import VideoStream, build_cmd, find_ffmpeg, kbps_for_quality, probe as probe_video  # noqa: E402
-from rd_common import (GITHUB_REPO, SCANCODES, VK_FALLBACK, LowLevelHook, UpdateError, __version__,  # noqa: E402
-                       check_latest, cleanup_old_versions, download_asset, launch, mark_ready, self_test,
-                       swap_back, swap_in, tailscale_lookup_ip, tailscale_peers, tailscale_self, wait_ready)
+from rd_common import (GITHUB_REPO, SCANCODES, STOP_REQUEST, VK_FALLBACK, LowLevelHook, UpdateError,  # noqa: E402
+                       __version__, can_spawn_roles, check_latest, cleanup_old_versions, download_asset, launch,
+                       mark_ready, new_token, self_test, spawn_role, swap_back, swap_in, tailscale_lookup_ip,
+                       tailscale_peers, tailscale_self, update_asset, wait_ready)
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "remote_host_config.json"
@@ -1054,7 +1055,7 @@ RUN_NAME = "RemoteDesktopHost"
 
 def autostart_command() -> str:
     if FROZEN:
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}" --host'
     pyw = Path(sys.executable).with_name("pythonw.exe")
     return f'"{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --tray'
 
@@ -1489,7 +1490,8 @@ def run_tray(args) -> int:
         new = exe.with_name(exe.stem + ".new" + exe.suffix)
         busy["update"] = True
         refresh()
-        ui = UpdateProgress(f"Updating Remote Host  v{__version__}  \u2192  v{info['version']}")
+        ui = UpdateProgress(f"Updating Remote Desktop  v{__version__}  \u2192  v{info['version']}")
+        asset = update_asset(info, "host")
         if not ui.ok:
             notify(f"Downloading v{info['version']}...")
         last = {"pct": -1}
@@ -1498,11 +1500,11 @@ def run_tray(args) -> int:
             pct = int(frac * 100)
             if pct != last["pct"]:
                 last["pct"] = pct
-                size = info["assets"].get("RemoteHost.exe", {}).get("size", 0)
+                size = info["assets"].get(asset, {}).get("size", 0)
                 ui.set(f"Downloading... {pct}%  ({frac * size / 1e6:.0f} / {size / 1e6:.0f} MB)", pct * 0.6)
         try:
             ui.set("Connecting to GitHub...", 0)
-            download_asset(info, "RemoteHost.exe", new, token, progress=progress)
+            download_asset(info, asset, new, token, progress=progress)
             ui.set("Download verified (SHA-256 matches). Testing the new version...", None)
             self_test(new, info["version"])
         except (UpdateError, OSError) as e:
@@ -1523,8 +1525,9 @@ def run_tray(args) -> int:
             ui.set("Installing (keeping a backup of the current version)...", 80)
             backup = swap_in(exe, new)
             ui.set(f"Starting v{info['version']} and waiting for it to report ready...", None)
-            proc = launch(exe, ["--post-update"])
-            if wait_ready(DATA_DIR, proc, info["version"]):
+            handshake = new_token()
+            proc = launch(exe, ["--host", "--post-update", handshake])
+            if wait_ready(DATA_DIR, proc, info["version"], token=handshake):
                 log.info("Update to v%s succeeded; exiting old version", info["version"])
                 ui.set(f"Updated to v{info['version']}. Done!", 100)
                 ui.close(delay=1.2)
@@ -1573,6 +1576,26 @@ def run_tray(args) -> int:
                                    "\nInstall FFmpeg: winget install Gyan.FFmpeg, then click this line again."))
         threading.Thread(target=report, daemon=True).start()
 
+    def open_client():
+        try:
+            spawn_role("client")
+        except OSError as e:
+            message_box(f"Couldn't open the Remote Desktop window:\n{e}", error=True)
+
+    def watch_stop_request():
+        """The client's 'Host this PC: off' switch drops a file here; quit cleanly when it appears."""
+        flag = DATA_DIR / STOP_REQUEST
+        while True:
+            time.sleep(1.5)
+            if flag.exists():
+                try:
+                    flag.unlink()
+                except OSError:
+                    pass
+                log.info("Hosting switched off from the client window")
+                icon.stop()
+                return
+
     def quit_app(_icon, _item):
         icon.stop()
 
@@ -1600,6 +1623,8 @@ def run_tray(args) -> int:
              checked=lambda _: bool(cfg.get("lock_on_disconnect"))),
         Item("Start with Windows", toggle_autostart, checked=lambda _: bool(autostart_get())),
         Menu.SEPARATOR,
+        Item("Connect to another PC...", lambda: open_client(), visible=can_spawn_roles()),
+        Menu.SEPARATOR,
         Item("Check for updates...", lambda: check_updates(True), enabled=lambda _: not busy["update"]),
         Item("Open locally (test)", lambda: webbrowser.open(f"http://127.0.0.1:{port}")),
         Item("Open config file", lambda: open_path(CONFIG_PATH)),
@@ -1611,8 +1636,10 @@ def run_tray(args) -> int:
 
     def setup(_icon):
         _icon.visible = True
+        (DATA_DIR / STOP_REQUEST).unlink(missing_ok=True)  # stale request from before this start
+        threading.Thread(target=watch_stop_request, daemon=True, name="stop-watch").start()
         if getattr(args, "post_update", False):
-            mark_ready(DATA_DIR)
+            mark_ready(DATA_DIR, args.post_update if args.post_update not in (True, "1") else None)
             notify(f"Updated to v{__version__}.")
         if FROZEN:
             threading.Thread(target=cleanup_old_versions, args=(Path(sys.executable),), daemon=True).start()
@@ -1640,8 +1667,9 @@ def run_selftest(out: str) -> int:
     return 0
 
 
-def main():
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(description="Lightweight remote desktop host")
+    ap.add_argument("--host", action="store_true", help=argparse.SUPPRESS)  # combined-app role flag (no-op here)
     ap.add_argument("--bind", help='"0.0.0.0", "tailscale", or an IP (default from config)')
     ap.add_argument("--port", type=int)
     ap.add_argument("--pin", help="set a new PIN (saved to config)")
@@ -1649,8 +1677,8 @@ def main():
     mode.add_argument("--tray", action="store_true", help="run as a system tray app (default for the .exe)")
     mode.add_argument("--console", action="store_true", help="run in the console (default for the script)")
     ap.add_argument("--selftest", metavar="FILE", help=argparse.SUPPRESS)
-    ap.add_argument("--post-update", action="store_true", help=argparse.SUPPRESS)
-    args = ap.parse_args()
+    ap.add_argument("--post-update", nargs="?", const="1", default=None, help=argparse.SUPPRESS)  # [token]
+    args = ap.parse_args(argv)
     if args.selftest:
         return run_selftest(args.selftest)
     tray = args.tray or (FROZEN and not args.console)

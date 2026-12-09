@@ -24,8 +24,8 @@ class Menu:
 
 
 class MenuItem:
-    def __init__(self, text, action, checked=None, radio=False, default=False, enabled=True):
-        self.text = text
+    def __init__(self, text, action, checked=None, radio=False, default=False, enabled=True, visible=True):
+        self.text, self.visible = text, visible
         self.submenu = action if isinstance(action, Menu) else None
         self.action = None if self.submenu else _assert_action(action)
         self.checked, self.enabled = checked, enabled

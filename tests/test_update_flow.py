@@ -143,7 +143,7 @@ def _run_update(monkeypatch, tmp_path, ready: bool):
             launched.append("killed")
 
     monkeypatch.setattr(R, "launch", lambda e, a: launched.append((Path(e).read_text(), a)) or Proc())
-    monkeypatch.setattr(R, "wait_ready", lambda d, p, v, timeout=45: ready)
+    monkeypatch.setattr(R, "wait_ready", lambda d, p, v, timeout=45, token=None: ready)
     monkeypatch.setattr(R, "release_instance", lambda: None)
     monkeypatch.setattr(R, "single_instance", lambda wait_s=0: True)
     starts = []
@@ -186,7 +186,9 @@ def _run_update(monkeypatch, tmp_path, ready: bool):
 
 def test_update_success(monkeypatch, tmp_path, fake_tk):
     exe, launched, boxes, starts = _run_update(monkeypatch, tmp_path, ready=True)
-    assert exe.read_text() == "NEW" and launched == [("NEW", ["--post-update"])] and not boxes
+    assert exe.read_text() == "NEW" and len(launched) == 1 and launched[0][0] == "NEW" and not boxes
+    args = launched[0][1]
+    assert args[:2] == ["--host", "--post-update"] and len(args[2]) == 16  # one-time handshake token
     text = " | ".join(t for t in fake_tk.shown if not t.startswith("<"))
     for stage in ("Downloading... 25%", "Downloading... 100%", "Download verified", "self-test", "Installing",
                   "Starting v9.9.9", "Updated to v9.9.9"):

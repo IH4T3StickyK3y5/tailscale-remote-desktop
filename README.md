@@ -4,12 +4,12 @@ A lightweight, private remote desktop for Windows 11 that runs over a Tailscale 
 Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude...) from a laptop, without using noticeable CPU, GPU or RAM.
 
 ```
-  Laptop (client)                                   Gaming PC (host)
-  RemoteClient.exe   ──── Tailscale (WireGuard) ───▶  RemoteHost.exe (tray)
-  picks the PC by its Tailscale name                finds its own Tailscale IP
+  Laptop                                            Gaming PC
+  RemoteDesktop.exe  ──── Tailscale (WireGuard) ───▶  RemoteDesktop.exe (tray, hosting)
+  window: picks the PC by its Tailscale name        finds its own Tailscale IP
 ```
 
-> **Current version: v1.3.3**: fixes the frozen H.264 picture for good, plus hardware video, a compact toolbar, an update progress window and reliable in-app updates.
+> **Current version: v1.4.0**: **one app** for both sides. Every PC runs `RemoteDesktop.exe`; turn hosting on for the PCs you want to reach. Also fixes in-app updates rolling back on v1.3.2/v1.3.3.
 
 ---
 
@@ -42,6 +42,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 | **Keys menu** | Lock, Task Manager, Start, Win+D, Alt+Tab, Alt+F4, Snipping Tool and more, one click each. |
 | **2-way clipboard** | Buttons plus **Auto clip**: Ctrl+V pastes the laptop's clipboard on the PC, Ctrl+C copies back. |
 | **Private by default** | PIN login, allowlist of Tailscale devices, one viewer at a time, a notification on every connection, optional lock-on-disconnect. |
+| **One app** | The same `RemoteDesktop.exe` on every PC. Hosting is a switch: on for your gaming PC, off for a laptop that only connects. A PC can do both. |
 | **In-app updates** | Check for and install new releases from GitHub. Downloads are verified with SHA-256 and self-tested before they replace anything, with automatic rollback if the new version fails. |
 
 ---
@@ -50,17 +51,21 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 
 **Both PCs need [Tailscale](https://tailscale.com/download) installed and signed in to the same account.**
 
-### Gaming PC (host)
-1. Download **`RemoteHost.exe`** from [Releases](../../releases) and put it somewhere permanent, e.g. `C:\Tools\RemoteHost\`.
-2. Run **`AddFirewallRule_8080.bat`** once (it asks for admin). It opens port 8080 to Tailscale addresses only.
-3. **Recommended:** install FFmpeg for hardware H.264 video. Open a terminal and run `winget install Gyan.FFmpeg`. Without it everything still works over JPEG.
-4. Start **`RemoteHost.exe`**. A blue monitor icon appears in the tray (check the **^** overflow). The menu shows *Video: H.264 (h264_nvenc)* (or amf/qsv) when the GPU encoder is ready.
-5. Right-click it and choose **Copy PIN**. Optionally turn on **Start with Windows**.
+Download **`RemoteDesktop.exe`** from [Releases](../../releases) on each PC and put it somewhere permanent, e.g. `C:\Tools\RemoteDesktop\`. On first start it asks one question: *should other devices be able to connect to this PC?*
 
-### Laptop (client)
-1. Download **`RemoteClient.exe`** from [Releases](../../releases) and run it.
-2. Click **Find on Tailscale**, then **Add** next to your gaming PC. A green dot means the host is running.
-3. Click **Connect** and enter the PIN once. You stay logged in for 30 days.
+### Gaming PC (answer **Yes**)
+1. Run **`AddFirewallRule_8080.bat`** once (it asks for admin). It opens port 8080 to Tailscale addresses only.
+2. **Recommended:** install FFmpeg for hardware H.264 video. Open a terminal and run `winget install Gyan.FFmpeg`. Without it everything still works over JPEG.
+3. A blue monitor icon appears in the tray (check the **^** overflow). The menu shows *Video: H.264 (h264_nvenc)* (or amf/qsv) when the GPU encoder is ready.
+4. Right-click it and choose **Copy PIN**. Optionally turn on **Start with Windows**.
+
+### Laptop (answer **No**)
+1. The window opens. Click **Find on Tailscale**, then **Add** next to your gaming PC. A green dot means the host is running.
+2. Click **Connect** and enter the PIN once. You stay logged in for 30 days.
+
+Changed your mind? The window's **This PC** section turns hosting on or off, and the tray's **Connect to another PC...** opens the window from a host.
+
+> 🔁 **Coming from v1.3?** Use the in-app update. Your existing `RemoteHost.exe` / `RemoteClient.exe` become the new app and keep their role, settings, PIN and saved hosts. You can rename either one to `RemoteDesktop.exe` whenever you like.
 
 > 💡 No exe? Any browser on your tailnet works: `http://<pc-tailscale-name>:8080` (with MagicDNS on) or `http://<tailscale-ip>:8080`.
 > Browsers use JPEG: they only allow the H.264 decoder (WebCodecs) on HTTPS or localhost. The app gets around this with a built-in localhost relay, and `RemoteClient_EdgeApp.bat` with a browser flag.
@@ -72,15 +77,13 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 On the gaming PC, in the source folder:
 
 ```bat
-build_apps.bat            :: both apps
-build_apps.bat host       :: RemoteHost.exe only
-build_apps.bat client     :: RemoteClient.exe only
+build_apps.bat
 ```
 
-This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `dist\`. Attach all three to a release, because the updater needs the checksums.
+This writes **`RemoteDesktop.exe`**, two identical copies named `RemoteHost.exe` and `RemoteClient.exe` (so v1.3.x updaters can find the new version), and **`SHA256SUMS.txt`** to `dist\`. Attach all four to the release, because the updater needs the checksums.
 
-> ⚠️ **Client build fails on the newest Python?** pywebview needs `pythonnet`, which can lag behind new Python releases.
-> Install Python 3.12, then run `set BUILD_PY=py -3.12` and `build_apps.bat client`.
+> ⚠️ **Build fails on the newest Python?** pywebview needs `pythonnet`, which can lag behind new Python releases.
+> Install an older Python, then run `set BUILD_PY=py -3.13` and `build_apps.bat`.
 
 ---
 
@@ -105,11 +108,12 @@ This writes `RemoteHost.exe`, `RemoteClient.exe` and **`SHA256SUMS.txt`** to `di
 | Pause remote input while I use this PC | Local-user priority (on by default) |
 | Lock this PC when the viewer disconnects | Locks Windows after each session |
 | Start with Windows | Adds or removes the startup entry |
+| Connect to another PC... | Opens the window (hosts list) |
 | Check for updates... | See [Updates](#-updates) |
 | Open locally / config / log, Quit | |
 
 ### Client app
-- **Hosts screen:** your saved PCs with online dots, **Find on Tailscale**, add manually, auto-connect to the last host, **Check for updates**.
+- **Hosts screen:** your saved PCs with online dots, **Find on Tailscale**, add manually, auto-connect to the last host, **This PC** (hosting on/off), **Check for updates**.
 - **Toolbar** (while connected):
 
 | Control | What it does |
@@ -137,7 +141,7 @@ Installing an update goes like this:
 2. It verifies the **SHA-256** against GitHub's asset digest or the release's `SHA256SUMS.txt`. A mismatch means nothing changes.
 3. It runs the new exe's **self-test** (does it start, and does it have every module?).
 4. It swaps the files, keeping a backup, and starts the new version.
-5. It waits for the new version to report **ready**. If it doesn't, it kills it, **restores the old exe** and carries on.
+5. It waits for the new version to report **ready** (with a one-time token). If it doesn't, it kills it, **restores the old exe** and carries on.
 
 > 🔐 **Private repo?** GitHub hides private releases from anonymous requests. Either make the repo public, or create a
 > [fine-grained token](https://github.com/settings/personal-access-tokens/new) for this repo only with **Contents: Read-only**,
@@ -249,9 +253,15 @@ python -m pytest
 
 ## 🐍 Running from source
 
-`rd_common.py` (and `rd_video.py` for the host) must sit next to the scripts.
+`rd_common.py` and `rd_video.py` must sit next to the scripts.
 
-**Host**
+**Combined app** (same as the exe)
+```bat
+RemoteDesktop.bat                   :: installs dependencies, then asks host / client on first run
+RemoteDesktop.bat --host            :: tray host     RemoteDesktop.bat --client   :: the window
+```
+
+**Host only**
 ```bat
 pip install fastapi uvicorn websockets mss pillow pyperclip pystray
 StartRemoteHost.bat                 :: console window
@@ -259,7 +269,7 @@ python remote_host.py --tray        :: tray app
 ```
 Options: `--bind tailscale`, `--port 9000`, `--pin 12345678`, `--console`, `--tray`
 
-**Client**
+**Client only**
 ```bat
 pip install pywebview pyperclip
 RemoteClient.bat                    :: app window
@@ -276,13 +286,14 @@ Version history: [CHANGELOG.md](CHANGELOG.md)
 
 | File | Purpose |
 |---|---|
+| `remote_desktop.py` | The app's entry point: picks the host and/or client role |
 | `remote_host.py` | Host: server, capture, input, built-in web client, tray app |
 | `remote_client.py` | Client app: hosts list, Tailscale discovery, key capture |
 | `rd_common.py` | Shared code: Tailscale lookup, low-level hooks, updater, key map |
 | `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, FLV stream parser |
 | `tests/`, `pytest.ini`, `.github/workflows/tests.yml` | Test suite + CI |
-| `build_apps.bat` | Builds both exes and `SHA256SUMS.txt` |
-| `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |
+| `build_apps.bat` | Builds `RemoteDesktop.exe` (+ v1.3-compatible copies) and `SHA256SUMS.txt` |
+| `RemoteDesktop.bat` / `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |
 | `RemoteClient_EdgeApp.bat` | Client with no install (Edge app mode) |
 | `AddFirewallRule_8080.bat` | One-time firewall rule (Tailscale range only) |
 | `assets/` | App icons |

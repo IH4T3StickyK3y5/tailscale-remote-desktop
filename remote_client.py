@@ -31,6 +31,8 @@ if sys.stdout is None or sys.stderr is None:  # PyInstaller --windowed
     sys.stdout = sys.stdout or _devnull
     sys.stderr = sys.stderr or _devnull
 
+from rd_common import (HOST_DATA, STOP_REQUEST, can_spawn_roles, host_already_running, load_app, new_token, save_app,  # noqa: E402
+                       spawn_role, update_asset)
 from rd_common import (FROZEN, GITHUB_REPO, IS_WIN, BackgroundQueue, LowLevelHook, UpdateError,  # noqa: E402
                        __version__, check_latest, cleanup_old_versions, code_from_hook, download_asset, launch,
                        mark_ready, own_window_is_foreground, self_test, swap_back, swap_in, tailscale_cli,
@@ -44,7 +46,7 @@ def _selftest(out: str) -> int:
     return 0
 
 
-if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
     sys.exit(_selftest(sys.argv[2]))
 
 try:
@@ -333,7 +335,7 @@ def install_update(info: dict, token) -> dict:
             _report(f"Downloading v{info['version']}... {pct}%")
     try:
         _report("Connecting to GitHub...")
-        download_asset(info, "RemoteClient.exe", new, token, progress=progress)
+        download_asset(info, update_asset(info, "client"), new, token, progress=progress)
         _report("Download verified (SHA-256). Testing the new version...")
         self_test(new, info["version"])
     except (UpdateError, OSError) as e:
@@ -344,8 +346,9 @@ def install_update(info: dict, token) -> dict:
         _report("Installing (keeping a backup)...")
         backup = swap_in(exe, new)
         _report(f"Starting v{info['version']}...")
-        proc = launch(exe, ["--post-update"])
-        if wait_ready(DATA, proc, info["version"]):
+        handshake = new_token()
+        proc = launch(exe, ["--client", "--post-update", handshake])
+        if wait_ready(DATA, proc, info["version"], token=handshake):
             threading.Timer(0.3, lambda: os._exit(0)).start()
             return {"ok": True}
         try:
@@ -368,6 +371,19 @@ def install_update(info: dict, token) -> dict:
 # ------------------------------------------------------------------------------------------
 # JS API
 # ------------------------------------------------------------------------------------------
+def host_running() -> bool:
+    return host_already_running()
+
+
+def wait_port(up: bool, timeout: float) -> bool:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if host_running() == up:
+            return True
+        time.sleep(0.5)
+    return False
+
+
 class Api:
     """Exposed to every page in the window as window.pywebview.api.* (methods only, no attributes)."""
 
@@ -447,6 +463,29 @@ class Api:
         window.load_html(LAUNCHER_HTML)
         return True
 
+    # --- this PC as a host (combined app) ---------------------------------------------------
+    def host_state(self):
+        return {"available": can_spawn_roles() and IS_WIN, "running": host_running()}
+
+    def set_hosting(self, on):
+        """Start/stop the tray host on THIS PC. Remembered for next launch of RemoteDesktop.exe."""
+        app = load_app()
+        app["host_enabled"] = bool(on)
+        save_app(app)
+        if on and not host_running():
+            try:
+                spawn_role("host")
+            except OSError as e:
+                return {"ok": False, "error": str(e), "running": False}
+            ok = wait_port(True, 25)
+            return {"ok": ok, "running": ok, "error": None if ok else "The host didn't start. Check its log."}
+        if not on and host_running():
+            HOST_DATA.mkdir(parents=True, exist_ok=True)
+            (HOST_DATA / STOP_REQUEST).write_text("stop", "utf-8")
+            ok = wait_port(False, 15)
+            return {"ok": ok, "running": not ok, "error": None if ok else "The host didn't stop. Use its tray icon > Quit."}
+        return {"ok": True, "running": host_running()}
+
     # --- updates -------------------------------------------------------------------------
     def check_update(self):
         repo, token = update_settings()
@@ -525,6 +564,10 @@ label.chk{display:flex;gap:8px;align-items:center;color:#9aa0aa;font-size:13px;m
 <div class="add"><input type="text" id="name" placeholder="Name (optional)" style="flex:0.6">
 <input type="text" id="url" placeholder="device-name:8080 or IP:8080"><button id="addb">Add</button></div>
 <label class="chk"><input type="checkbox" id="auto"> Connect to the last host automatically when the app opens</label>
+<div id="hostbox" style="display:none"><h2>This PC</h2>
+<div class="row"><span class="dot" id="hdot"></span><div class="meta"><div class="name">Let my other devices connect to this PC</div>
+<div class="detail" id="hdetail">Runs in the tray. Turn on for your gaming PC, leave off on a laptop you only connect from.</div></div>
+<button class="ghost" id="hbtn">...</button></div></div>
 <div class="foot"><span id="ver"></span><button class="ghost" id="upd">Check for updates</button><span id="updmsg" class="msg"></span></div>
 </div>
 <script>
@@ -594,8 +637,22 @@ $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
 $('auto').onchange = (e) => api.set_auto(e.target.checked);
 $('tsb').onclick = findTs;
 $('upd').onclick = checkUpdate;
+async function hostUi() {
+  const h = await api.host_state();
+  if (!h.available) return;
+  $('hostbox').style.display = 'block';
+  $('hdot').className = 'dot ' + (h.running ? 'up' : 'down');
+  $('hbtn').textContent = h.running ? 'Turn off' : 'Turn on';
+  $('hbtn').disabled = false;
+  $('hbtn').onclick = async () => {
+    $('hbtn').disabled = true; $('hbtn').textContent = h.running ? 'Stopping...' : 'Starting...';
+    const r = await api.set_hosting(!h.running);
+    if (!r.ok) $('err').textContent = r.error;
+    hostUi();
+  };
+}
 async function boot() {
-  api = window.pywebview.api; await render();
+  api = window.pywebview.api; await render(); hostUi();
   if (!state.hosts.length && state.tailscale) findTs();
 }
 if (window.pywebview && window.pywebview.api && window.pywebview.api.get_state) boot();
@@ -603,10 +660,19 @@ else window.addEventListener('pywebviewready', boot);
 </script></body></html>"""
 
 
-def main():
+def main(argv: list[str] | None = None):
     global window, cfg, CAPTURE, PROXY
-    post_update = "--post-update" in sys.argv
-    argv = [a for a in sys.argv[1:] if a != "--post-update"]
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) >= 2 and argv[0] == "--selftest":
+        return _selftest(argv[1])
+    argv = [a for a in argv if a != "--client"]
+    post_update, handshake = False, None
+    if "--post-update" in argv:
+        i = argv.index("--post-update")
+        post_update = True
+        if i + 1 < len(argv) and "://" not in argv[i + 1] and ":" not in argv[i + 1]:
+            handshake = argv.pop(i + 1)  # token from a v1.4+ updater
+        argv.pop(i)
     cfg = load_cfg()
     WEB_STORAGE.mkdir(parents=True, exist_ok=True)
     try:
@@ -633,7 +699,7 @@ def main():
             except Exception:
                 pass
         if post_update:
-            mark_ready(DATA)
+            mark_ready(DATA, handshake)
         if FROZEN:
             threading.Thread(target=cleanup_old_versions, args=(Path(sys.executable),), daemon=True).start()
         if direct and reachable(direct["url"]):

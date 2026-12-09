@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.4.0
+**One app: `RemoteDesktop.exe`**
+- Host and client are now one exe. Every PC runs the same file; the first start asks whether other devices may connect to this PC.
+- **Hosting on:** runs in the tray as before. Double-clicking the exe again, or the tray's new **Connect to another PC...**, opens the window.
+- **Hosting off:** opens the window. Its new **This PC** section starts or stops hosting at any time.
+- The two roles run as separate processes, so closing the window never stops hosting, and quitting the tray never ends a session you're viewing.
+- Settings, PIN and saved hosts stay where they were (`%APPDATA%\RemoteDesktopHost`, `%APPDATA%\RemoteDesktopClient`).
+- **Start with Windows** now runs `RemoteDesktop.exe --host`; an existing entry updates itself.
+
+**Fixed**
+- **In-app updates from v1.3.2/v1.3.3 rolled back after 45 s.** Starting the new version with a clean environment makes PyInstaller run it as two processes, and the new version reported the inner one's process ID, which the updater didn't recognise. The handover now uses a one-time token. v1.4.0 also answers with the ID the old updaters expect, so **v1.3.2/v1.3.3 can update to v1.4.0 from the app**.
+
+**Upgrading:** v1.3.x updaters download `RemoteHost.exe` / `RemoteClient.exe`. The release ships both as identical copies of `RemoteDesktop.exe`; an exe with either old name keeps its old role. From v1.4.0 the updater downloads `RemoteDesktop.exe`.
+
+**Tests:** 67 (new: token handshake, compatibility with old updaters, role choice, update asset choice).
+
 ## v1.3.3
 **Fixed: the real cause of the frozen H.264 picture** (input worked, status showed `0 KB/s`)
 - The video was packaged as fragmented MP4, and FFmpeg's MP4 writer holds every frame until the **next** one arrives (it needs the frame's duration). The host only makes a frame when the screen changes, so on a quiet screen you saw an old picture, or nothing at all, until something else changed.
