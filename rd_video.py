@@ -355,9 +355,12 @@ def kbps_for_quality(q: int) -> int:
 def build_cmd(ffmpeg: str, encoder: str, output_idx: int = 0, fps: int = 30, kbps: int = 8000,
               source: list | None = None, frames: int | None = None, to_null: bool = False) -> list:
     """source overrides the ddagrab input (tests use lavfi testsrc + libx264)."""
+    # Constant frame rate on purpose (ddagrab's default dup_frames=1). With dup_frames=0 frames only come when the
+    # screen changes, and the fragmented-MP4 muxer holds each frame until the NEXT one arrives (it needs the
+    # duration), so a quiet screen showed an old picture or nothing at all (v1.3.0-1.3.2 "frozen" bug).
+    # Unchanged frames cost the GPU encoder almost nothing and are a few hundred bytes each.
     src = source or ["-f", "lavfi", "-i",
-                     f"ddagrab=output_idx={int(output_idx)}:framerate={int(fps)}:draw_mouse=0"
-                     + (":dup_frames=0" if not frames else "")]
+                     f"ddagrab=output_idx={int(output_idx)}:framerate={int(fps)}:draw_mouse=0"]
     rate = [f"-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.5)}k", "-bufsize", f"{kbps}k"]
     enc = {
         "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",

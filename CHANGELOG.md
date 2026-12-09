@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.3
+**Fixed: the real cause of the frozen H.264 picture** (input worked, status showed `0 KB/s`)
+- The host asked FFmpeg for frames only when the screen changed. With irregular frames like that, FFmpeg's fragmented-MP4 output holds each frame until the **next** one arrives (it needs to know the frame's duration). On a quiet screen you saw an old picture, or nothing at all, until something else changed. Reproduced with FFmpeg: a frame made at 0 s with the next change at 3 s didn't arrive until 2.6 s, and the last one never came. Steady frames arrive within 0.1 s.
+- The stream now runs at a steady rate (30 fps, or 3 fps in Eco). Unchanged frames are tiny for the GPU encoder, a few KB/s.
+- The v1.3.1 header fix (no frame reordering) and the decoder-stall watchdog stay. They're correct and harmless, but they weren't this bug.
+- Regression tests for both behaviours (irregular frames held, steady frames immediate).
+
 ## v1.3.2
 **Fixed**
 - **Updates rolling back with "The new version didn't start properly".** A PyInstaller one-file app passes private environment variables to programs it starts. Because the update starts the new version from the same exe path, its bootloader reused the *old* version's unpacked files instead of unpacking its own. v1.3.1 added compiled parts (tkinter for the progress window) that weren't there, so it died silently at startup. v1.3.0 only "worked" by luck. The updater now starts the new version (and its self-test) with a clean environment and `PYINSTALLER_RESET_ENVIRONMENT=1`.
@@ -21,7 +28,7 @@
 
 ## v1.3.0
 **New**
-- **Hardware H.264 video.** FFmpeg's `ddagrab` captures the screen on the GPU and NVENC, AMF or Quick Sync encodes it (the first that works is picked at startup). It's streamed as fragmented MP4 and decoded with WebCodecs in the client: smooth 30 fps, sharp text, and almost no CPU on the PC. A still screen sends nothing. Falls back to JPEG automatically if FFmpeg is missing, the GPU can't encode, or the stream fails mid-session.
+- **Hardware H.264 video.** FFmpeg's `ddagrab` captures the screen on the GPU and NVENC, AMF or Quick Sync encodes it (the first that works is picked at startup). It's streamed as fragmented MP4 and decoded with WebCodecs in the client: smooth 30 fps, sharp text, and almost no CPU on the PC. A still screen costs almost nothing. Falls back to JPEG automatically if FFmpeg is missing, the GPU can't encode, or the stream fails mid-session.
 - **Localhost relay in RemoteClient.exe**, so the page counts as a secure context (needed for WebCodecs and the clipboard API).
 - **Keys menu:** Lock PC and Task Manager (done on the host, since Windows ignores injected Win+L), Start, Show desktop, Task view, Alt+Tab, Alt+F4, Explorer, Run, Settings, Snipping Tool, Ctrl+Esc, Print Screen.
 - **Sharp text:** full-resolution frames are never scaled past 1:1 device pixels (correct on 125%/150% laptops), plus a **1:1** button. The cursor marker moved to its own overlay.

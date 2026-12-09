@@ -47,7 +47,8 @@ def to_annexb(avcc: bytes, samples) -> bytes:
 def test_kbps_and_cmd():
     assert V.kbps_for_quality(30) == 1500 and V.kbps_for_quality(95) == 20000
     cmd = " ".join(V.build_cmd("ffmpeg", "h264_nvenc", 1, 30, 8000))
-    assert "ddagrab=output_idx=1:framerate=30:draw_mouse=0:dup_frames=0" in cmd
+    assert "ddagrab=output_idx=1:framerate=30:draw_mouse=0" in cmd
+    assert "dup_frames=0" not in cmd, "irregular frames get held back by the MP4 muxer (frozen picture)"
     assert "-tune ull" in cmd and "frag_every_frame" in cmd and cmd.endswith("pipe:1")
 
 
@@ -179,3 +180,45 @@ def test_strip_parameter_sets():
     sample = nal(0x67, b"sps") + nal(0x68, b"pps") + nal(0x06, b"sei") + nal(0x65, b"idr")
     assert V.strip_parameter_sets(sample, 4) == nal(0x06, b"sei") + nal(0x65, b"idr")
     assert V.strip_parameter_sets(b"\x00\x00\x09junk", 4) == b"\x00\x00\x09junk", "malformed -> unchanged"
+
+
+@needs_ffmpeg
+def test_irregular_frames_would_be_held_back():
+    """Documents WHY the stream must be constant-frame-rate: with frames only on screen changes (VFR), the MP4
+    muxer holds each frame until the next one. Screen changes at 0 s and 3 s: the 0 s frame must not arrive
+    before the 3 s one is made, proving the hold (if FFmpeg ever stops doing this, the test tells us)."""
+    stamps, done, t0 = [], threading.Event(), time.time()
+
+    def on(ev):
+        if ev[0] == "frame":
+            stamps.append(time.time() - t0)
+        if ev[0] == "exit":
+            done.set()
+    src = ["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10,select='eq(n\\,0)+eq(n\\,30)'"]
+    cmd = V.build_cmd(FFMPEG, "libx264", kbps=500, source=src)
+    i = cmd.index("-an")
+    cmd[i:i] = ["-t", "4"]
+    V.VideoStream(cmd, on).start()
+    done.wait(30)
+    assert not stamps or stamps[0] > 2.0, f"VFR frame arrived at {stamps[0]:.1f}s; the hold is gone"
+
+
+@needs_ffmpeg
+def test_constant_rate_frames_arrive_immediately():
+    """What we actually stream: constant frame rate -> every frame leaves FFmpeg right away."""
+    stamps, done, t0 = [], threading.Event(), time.time()
+
+    def on(ev):
+        if ev[0] == "frame":
+            stamps.append(time.time() - t0)
+        if ev[0] == "exit":
+            done.set()
+    src = ["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=2"]
+    cmd = V.build_cmd(FFMPEG, "libx264", kbps=500, source=src)
+    i = cmd.index("-an")
+    cmd[i:i] = ["-t", "2.1"]
+    V.VideoStream(cmd, on).start()
+    done.wait(30)
+    assert len(stamps) >= 4 and stamps[0] < 0.4, stamps
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert all(0.3 < g < 0.7 for g in gaps[:3]), f"frames should arrive as made, ~0.5 s apart: {stamps}"
