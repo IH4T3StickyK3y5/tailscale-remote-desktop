@@ -11,6 +11,7 @@ if not defined PY (
   pause & exit /b 1
 )
 
+%PY% -m pip --version >nul 2>nul || %PY% -m ensurepip --upgrade >nul 2>nul
 %PY% -c "import webview, pyperclip" >nul 2>nul
 if errorlevel 1 (
   echo Installing pywebview + pyperclip...

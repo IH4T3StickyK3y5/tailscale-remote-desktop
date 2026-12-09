@@ -18,6 +18,17 @@ if not defined PY ( echo [!] Python 3 not found. & pause & exit /b 1 )
 echo Using: %PY%
 %PY% --version
 
+rem Some Python installs ship without pip: bootstrap it instead of failing
+%PY% -m pip --version >nul 2>nul
+if errorlevel 1 (
+  echo pip is missing - installing it with ensurepip...
+  %PY% -m ensurepip --upgrade || (
+    echo [!] Couldn't install pip. Re-run the Python installer, choose Modify, and tick "pip".
+    pause
+    exit /b 1
+  )
+)
+
 if /i "%WHAT%"=="client" goto client
 
 :host
