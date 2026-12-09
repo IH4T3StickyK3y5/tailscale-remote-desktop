@@ -9,7 +9,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
   picks the PC by its Tailscale name                finds its own Tailscale IP
 ```
 
-> **Current version: v1.3.1**: hardware H.264 video, a compact toolbar with dropdown menus, an update progress window, and a fix for a frozen picture on some GPUs.
+> **Current version: v1.3.2**: hardware H.264 video, a compact toolbar with dropdown menus, an update progress window, and reliable in-app updates.
 
 ---
 
@@ -225,6 +225,7 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 | Keys still go to the laptop | Key capture needs **RemoteClient.exe** (a browser can't capture Win/Alt+Tab). Click the remote screen first |
 | My input stops working | Someone (or something) is using the PC's mouse or keyboard. Turn off *Pause remote input while I use this PC* if that's unwanted |
 | Can't control Task Manager / installers | Windows blocks input into admin windows. Run the host as admin if you need that |
+| Update rolls back: "The new version didn't start properly" | Fixed in v1.3.2 (see CHANGELOG). Coming from v1.3.0/v1.3.1, replace the exes by hand once. Otherwise check `remote_host.log` for the exit code and `crash.log` in the same folder |
 | Update says "No releases found" | The repo is private, so add `github_token` (see [Updates](#-updates)) |
 | Update says "No checksum published" | Attach `SHA256SUMS.txt` (made by `build_apps.bat`) to the release |
 | "Already running" / port in use | Quit the other copy (tray icon or `StartRemoteHost.bat` console) |

@@ -352,7 +352,7 @@ def install_update(info: dict, token) -> dict:
             proc.kill()
         except Exception:
             pass
-        _report("The new version didn't start. Rolling back...")
+        _report(f"The new version didn't start (exit code {proc.poll()}). Rolling back...")
         time.sleep(1)
         swap_back(exe, backup)
         return {"ok": False, "error": "The new version didn't start properly, so it was rolled back."}

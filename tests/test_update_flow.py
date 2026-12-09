@@ -136,6 +136,9 @@ def _run_update(monkeypatch, tmp_path, ready: bool):
     class Proc:
         pid = 99
 
+        def poll(self):
+            return 1
+
         def kill(self):
             launched.append("killed")
 

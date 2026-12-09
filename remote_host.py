@@ -1532,7 +1532,7 @@ def run_tray(args) -> int:
                 icon.stop()
                 return
             ui.set("The new version didn't start properly. Rolling back...", None)
-            log.warning("New version didn't report ready; rolling back")
+            log.warning("New version didn't report ready (exit code %s); rolling back", proc.poll())
             try:
                 proc.kill()
             except Exception:
@@ -1657,6 +1657,15 @@ def main():
 
     resolve_paths()
     setup_logging(console=not tray)
+    log.info("Start v%s pid %s%s%s", __version__, os.getpid(), " (post-update)" if args.post_update else "",
+             f" [inherited PyInstaller env: {sorted(k for k in os.environ if k.upper().startswith('_PYI_'))}]"
+             if FROZEN and os.environ.get("PYINSTALLER_RESET_ENVIRONMENT") != "1" and args.post_update else "")
+    try:  # hard crashes (access violations etc.) leave a trace instead of vanishing
+        import faulthandler
+        RUNTIME["crash_file"] = open(DATA_DIR / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(RUNTIME["crash_file"])
+    except Exception:
+        pass
     if not single_instance(wait_s=20 if args.post_update else 0):
         msg = "Remote Host is already running (check the system tray)."
         message_box(msg) if tray else print(f"[!] {msg}")

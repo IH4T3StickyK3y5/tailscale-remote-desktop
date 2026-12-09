@@ -208,3 +208,36 @@ def test_background_queue_batches():
         q.put(i)
     time.sleep(0.3)
     assert sum(got, []) == [0, 1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------- PyInstaller hand-over environment (v1.3.1 bug)
+POISON = {"_PYI_ARCHIVE_FILE": r"C:\old\RemoteHost.exe", "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI1234",
+          "_PYI_PARENT_PROCESS_LEVEL": "1", "_MEIPASS2": r"C:\Temp\_MEI1234", "TCL_LIBRARY": r"C:\Temp\_MEI1234\tcl",
+          "TK_LIBRARY": r"C:\Temp\_MEI1234\tk"}
+
+
+def test_clean_env_drops_pyinstaller_state(monkeypatch):
+    for k, v in POISON.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("KEEP_ME", "yes")
+    env = C.clean_env()
+    assert not set(POISON) & set(env), "old unpack-folder state must not reach the new version"
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["KEEP_ME"] == "yes" and "PATH" in env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as the fake exe")
+def test_launch_and_self_test_pass_clean_env(monkeypatch, tmp_path):
+    for k, v in POISON.items():
+        monkeypatch.setenv(k, v)
+    dump = tmp_path / "env.json"
+    exe = tmp_path / "fake.sh"
+    exe.write_text(f'#!/bin/sh\n"{sys.executable}" -c "import json,os,sys; json.dump(dict(os.environ), open(r\'{dump}\',\'w\'));'
+                   f' (len(sys.argv) > 1) and open(sys.argv[-1],\'w\').write(\'9.9.9\')" "$@"\n')
+    exe.chmod(0o755)
+    C.launch(exe, ["--post-update"]).wait(10)
+    got = json.loads(dump.read_text())
+    assert not set(POISON) & set(got) and got["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    dump.unlink()
+    C.self_test(exe, "9.9.9")
+    got = json.loads(dump.read_text())
+    assert not set(POISON) & set(got), "self-test must see the same clean environment as the real launch"

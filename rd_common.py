@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 GITHUB_REPO = "IH4T3StickyK3y5/tailscale-remote-desktop"
 IS_WIN = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -364,13 +364,26 @@ def download_asset(info: dict, name: str, dest: Path, token: str | None = None, 
     return dest
 
 
+def clean_env() -> dict:
+    """Environment for starting ANOTHER copy of a PyInstaller one-file app.
+    A frozen app passes private _PYI_* variables to its children; if the child is the same exe path (exactly
+    what an update does), its bootloader reuses the OLD version's unpacked files instead of unpacking its own.
+    New compiled parts (e.g. tkinter in v1.3.1) are then missing and the new version dies silently at startup.
+    PYINSTALLER_RESET_ENVIRONMENT=1 is PyInstaller's documented switch for app restarts; the _PYI_/_MEIPASS
+    and Tcl/Tk paths (they point into the old unpack folder) are removed as well."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("_PYI_", "_MEIPASS")) and k.upper() not in ("TCL_LIBRARY", "TK_LIBRARY", "TKPATH")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def self_test(exe: Path, expect_version: str, timeout: float = 120) -> None:
     """Run `<exe> --selftest <file>`: the new build must start, import everything and report its version."""
     out = exe.with_suffix(".selftest.txt")
     out.unlink(missing_ok=True)
     try:
         r = subprocess.run([str(exe), "--selftest", str(out)], timeout=timeout, creationflags=_NO_WINDOW,
-                           capture_output=True)
+                           capture_output=True, env=clean_env())
     except subprocess.TimeoutExpired:
         raise UpdateError("New version didn't finish its self-test in time.") from None
     got = out.read_text("utf-8").strip() if out.exists() else ""
@@ -448,7 +461,8 @@ def cleanup_old_versions(exe: Path) -> None:
 
 def launch(exe: Path, args: list[str]) -> subprocess.Popen:
     flags = 0x00000008 | 0x00000200 if IS_WIN else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen([str(exe), *args], creationflags=flags, close_fds=True, cwd=str(exe.parent))
+    return subprocess.Popen([str(exe), *args], creationflags=flags, close_fds=True, cwd=str(exe.parent),
+                            env=clean_env())
 
 
 class BackgroundQueue:

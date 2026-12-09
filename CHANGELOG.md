@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.2
+**Fixed**
+- **Updates rolling back with "The new version didn't start properly".** A PyInstaller one-file app passes private environment variables to programs it starts. Because the update starts the new version from the same exe path, its bootloader reused the *old* version's unpacked files instead of unpacking its own. v1.3.1 added compiled parts (tkinter for the progress window) that weren't there, so it died silently at startup. v1.3.0 only "worked" by luck. The updater now starts the new version (and its self-test) with a clean environment and `PYINSTALLER_RESET_ENVIRONMENT=1`.
+- **One-time manual step:** the updater in v1.3.0/v1.3.1 still has the bug, so replace both exes by hand once. From v1.3.2 on, the update button handles it.
+
+**Diagnostics**
+- The log gets a `Start vX pid N` line the instant the host starts. Hard crashes are written to `%APPDATA%\RemoteDesktopHost\crash.log`. A failed handover logs the new version's exit code, and the client shows it.
+
 ## v1.3.1
 **Fixed**
 - **Frozen picture with H.264** (input still worked). GPU encoders like NVENC write stream headers without the "frames are never reordered" flag, so decoders that follow the H.264 spec hold several frames back, and a still screen never pushes them out. The host now rewrites the header (VUI `max_num_reorder_frames = 0`) and drops in-band copies. Decoding is bit-identical.
