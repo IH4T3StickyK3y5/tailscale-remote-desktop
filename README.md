@@ -32,7 +32,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 
 | | |
 |---|---|
-| **Hardware H.264 video** | The PC's GPU captures and encodes the screen (NVIDIA NVENC, AMD AMF or Intel Quick Sync via FFmpeg), so it's smooth at 30 fps, sharp and light on bandwidth, and the CPU barely works. A still screen costs only a few KB/s. Falls back to JPEG automatically. |
+| **Hardware H.264 video** | The PC's GPU captures and encodes the screen (NVIDIA NVENC, AMD AMF or Intel Quick Sync via FFmpeg), so it's smooth at 30 fps, sharp and light on bandwidth, and the CPU barely works. A still screen sends nothing. Falls back to JPEG automatically. |
 | **Linked to Tailscale** | The host detects its own Tailscale IP. The client lists your tailnet devices and saves them **by name**, so nothing stores an IP and an IP change doesn't break anything. |
 | **Key capture (like VMware)** | Click the remote screen and **every** key goes to the PC: Win, Alt+Tab, Ctrl+Esc and so on. **Left Ctrl + Left Alt** gives the keyboard back. |
 | **The person at the PC wins** | If someone uses the PC's own mouse or keyboard, remote input pauses until they stop, and the client shows a banner. |
@@ -279,7 +279,7 @@ Version history: [CHANGELOG.md](CHANGELOG.md)
 | `remote_host.py` | Host: server, capture, input, built-in web client, tray app |
 | `remote_client.py` | Client app: hosts list, Tailscale discovery, key capture |
 | `rd_common.py` | Shared code: Tailscale lookup, low-level hooks, updater, key map |
-| `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, fragmented-MP4 parser |
+| `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, FLV stream parser |
 | `tests/`, `pytest.ini`, `.github/workflows/tests.yml` | Test suite + CI |
 | `build_apps.bat` | Builds both exes and `SHA256SUMS.txt` |
 | `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |

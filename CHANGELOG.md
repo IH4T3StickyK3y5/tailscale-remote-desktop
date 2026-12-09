@@ -2,10 +2,11 @@
 
 ## v1.3.3
 **Fixed: the real cause of the frozen H.264 picture** (input worked, status showed `0 KB/s`)
-- The host asked FFmpeg for frames only when the screen changed. With irregular frames like that, FFmpeg's fragmented-MP4 output holds each frame until the **next** one arrives (it needs to know the frame's duration). On a quiet screen you saw an old picture, or nothing at all, until something else changed. Reproduced with FFmpeg: a frame made at 0 s with the next change at 3 s didn't arrive until 2.6 s, and the last one never came. Steady frames arrive within 0.1 s.
-- The stream now runs at a steady rate (30 fps, or 3 fps in Eco). Unchanged frames are tiny for the GPU encoder, a few KB/s.
+- The video was packaged as fragmented MP4, and FFmpeg's MP4 writer holds every frame until the **next** one arrives (it needs the frame's duration). The host only makes a frame when the screen changes, so on a quiet screen you saw an old picture, or nothing at all, until something else changed.
+- Measured with FFmpeg, screen changes at 0 s and 3 s: with MP4 the first frame arrived at 2.75 s and the second only when FFmpeg stopped. With **FLV** (the live-streaming/RTMP format) they arrive at 0.2 s and 2.7 s, exactly when made.
+- The stream is now FLV, with a new parser that also reads the picture size from the stream header. A still screen sends nothing, and every change shows immediately.
 - The v1.3.1 header fix (no frame reordering) and the decoder-stall watchdog stay. They're correct and harmless, but they weren't this bug.
-- Regression tests for both behaviours (irregular frames held, steady frames immediate).
+- Regression tests: screen-change frames must arrive immediately, steady frames as they're made, and the picture size is checked for 1080p, 768p and 1440p.
 
 ## v1.3.2
 **Fixed**

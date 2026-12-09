@@ -47,9 +47,9 @@ def to_annexb(avcc: bytes, samples) -> bytes:
 def test_kbps_and_cmd():
     assert V.kbps_for_quality(30) == 1500 and V.kbps_for_quality(95) == 20000
     cmd = " ".join(V.build_cmd("ffmpeg", "h264_nvenc", 1, 30, 8000))
-    assert "ddagrab=output_idx=1:framerate=30:draw_mouse=0" in cmd
-    assert "dup_frames=0" not in cmd, "irregular frames get held back by the MP4 muxer (frozen picture)"
-    assert "-tune ull" in cmd and "frag_every_frame" in cmd and cmd.endswith("pipe:1")
+    assert "ddagrab=output_idx=1:framerate=30:draw_mouse=0:dup_frames=0" in cmd, "frames only on screen changes"
+    assert "-f flv" in cmd and "mp4" not in cmd, "FLV writes each frame immediately; MP4 held them (frozen picture)"
+    assert "-tune ull" in cmd and "-flvflags no_duration_filesize" in cmd and cmd.endswith("pipe:1")
 
 
 def test_probe_without_ffmpeg():
@@ -76,37 +76,24 @@ def test_stream_parses_and_decodes(tmp_path):
 def test_parser_any_chunking():
     raw = subprocess.run(V.build_cmd(FFMPEG, "libx264", source=SRC, frames=30), capture_output=True).stdout
     for step in (1, 7, 4096, len(raw)):
-        p, evs = V.FMP4Parser(), []
+        p, evs = V.FLVParser(), []
         for i in range(0, len(raw), step):
             evs += p.feed(raw[i:i + step])
         assert len([e for e in evs if e[0] == "frame"]) == 30, step
-
-
-@needs_ffmpeg
-def test_frames_arrive_live_not_batched():
-    stamps, done, t0 = [], threading.Event(), time.time()
-
-    def on(ev):
-        if ev[0] == "frame":
-            stamps.append(time.time() - t0)
-        if ev[0] == "exit":
-            done.set()
-    cmd = V.build_cmd(FFMPEG, "libx264", fps=2, kbps=500,
-                      source=["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=2"], frames=4)
-    V.VideoStream(cmd, on).start()
-    done.wait(20)
-    assert len(stamps) == 4 and stamps[1] - stamps[0] > 0.3
 
 
 # ------------------------------------------------------------------ SPS "no reorder" fix (frozen-screen bug)
 def _high_profile_stream(frames=20):
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
            "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-           "-profile:v", "high", "-bf", "0", "-pix_fmt", "yuv420p", "-f", "mp4",
-           "-movflags", "empty_moov+default_base_moof+frag_every_frame", "pipe:1"]
+           "-profile:v", "high", "-bf", "0", "-pix_fmt", "yuv420p", "-f", "flv", "pipe:1"]
     raw = subprocess.run(cmd, capture_output=True).stdout
-    m = raw.find(b"avcC")
-    avcc = raw[m + 4:m - 4 + struct.unpack(">I", raw[m - 4:m])[0]]
+    real = V.avcc_no_reorder
+    V.avcc_no_reorder = lambda a: a  # grab the encoder's ORIGINAL avcC
+    try:
+        avcc = [e for e in V.FLVParser().feed(raw) if e[0] == "init"][0][1]
+    finally:
+        V.avcc_no_reorder = real
     return raw, avcc
 
 
@@ -143,7 +130,7 @@ def test_sps_fix_adds_no_reorder(variant, tmp_path):
     assert info["restriction"] and info["reorder"] == 0 and info["max_dec_buf"] >= info["num_ref"]
     assert info["profile"] == orig["profile"] and info["num_ref"] == orig["num_ref"]
     # decode the whole stream with the fixed header: same frame count, no B-frame delay
-    P = V.FMP4Parser()
+    P = V.FLVParser()
     frames = [e for e in P.feed(raw) if e[0] == "frame"]
     f = tmp_path / "fixed.h264"
     f.write_bytes(to_annexb(_with_sps(avcc, fixed), [s for _, _, s in frames]))
@@ -158,7 +145,7 @@ def test_sps_fix_adds_no_reorder(variant, tmp_path):
 @needs_ffmpeg
 def test_parser_emits_patched_avcc():
     raw, _ = _high_profile_stream(5)
-    init = [e for e in V.FMP4Parser().feed(raw) if e[0] == "init"][0]
+    init = [e for e in V.FLVParser().feed(raw) if e[0] == "init"][0]
     info = V.sps_reorder_info(_sps(init[1]))
     assert info["restriction"] and info["reorder"] == 0
 
@@ -182,11 +169,7 @@ def test_strip_parameter_sets():
     assert V.strip_parameter_sets(b"\x00\x00\x09junk", 4) == b"\x00\x00\x09junk", "malformed -> unchanged"
 
 
-@needs_ffmpeg
-def test_irregular_frames_would_be_held_back():
-    """Documents WHY the stream must be constant-frame-rate: with frames only on screen changes (VFR), the MP4
-    muxer holds each frame until the next one. Screen changes at 0 s and 3 s: the 0 s frame must not arrive
-    before the 3 s one is made, proving the hold (if FFmpeg ever stops doing this, the test tells us)."""
+def _arrivals(src, secs=None):
     stamps, done, t0 = [], threading.Event(), time.time()
 
     def on(ev):
@@ -194,31 +177,40 @@ def test_irregular_frames_would_be_held_back():
             stamps.append(time.time() - t0)
         if ev[0] == "exit":
             done.set()
-    src = ["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10,select='eq(n\\,0)+eq(n\\,30)'"]
-    cmd = V.build_cmd(FFMPEG, "libx264", kbps=500, source=src)
-    i = cmd.index("-an")
-    cmd[i:i] = ["-t", "4"]
+    cmd = V.build_cmd(FFMPEG, "libx264", kbps=400, source=src)
+    if secs:
+        i = cmd.index("-an")
+        cmd[i:i] = ["-t", str(secs)]
     V.VideoStream(cmd, on).start()
     done.wait(30)
-    assert not stamps or stamps[0] > 2.0, f"VFR frame arrived at {stamps[0]:.1f}s; the hold is gone"
+    return stamps
 
 
 @needs_ffmpeg
-def test_constant_rate_frames_arrive_immediately():
-    """What we actually stream: constant frame rate -> every frame leaves FFmpeg right away."""
-    stamps, done, t0 = [], threading.Event(), time.time()
+def test_screen_change_frames_arrive_immediately():
+    """The v1.3.0-1.3.3 freeze: frames made only on screen changes (here at 0 s and 3 s) were held by the MP4
+    muxer until the NEXT change. With FLV each must arrive right away: the 0 s frame long before the 3 s one."""
+    s = _arrivals(["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:d=5,select='eq(n\\,0)+eq(n\\,30)'"])
+    assert len(s) == 2, s
+    assert s[0] < 1.5, f"first frame held back until {s[0]:.2f}s (frozen-picture bug)"
+    assert s[1] - s[0] > 1.5, f"second frame should come ~2.5-3 s later, not together: {s}"
 
-    def on(ev):
-        if ev[0] == "frame":
-            stamps.append(time.time() - t0)
-        if ev[0] == "exit":
-            done.set()
-    src = ["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=2"]
-    cmd = V.build_cmd(FFMPEG, "libx264", kbps=500, source=src)
-    i = cmd.index("-an")
-    cmd[i:i] = ["-t", "2.1"]
-    V.VideoStream(cmd, on).start()
-    done.wait(30)
-    assert len(stamps) >= 4 and stamps[0] < 0.4, stamps
-    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-    assert all(0.3 < g < 0.7 for g in gaps[:3]), f"frames should arrive as made, ~0.5 s apart: {stamps}"
+
+@needs_ffmpeg
+def test_steady_frames_arrive_as_made():
+    s = _arrivals(["-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=1/2"], secs=4.5)
+    assert len(s) >= 2 and s[0] < 1.5 and 1.4 < s[1] - s[0] < 2.6, s
+
+
+@needs_ffmpeg
+def test_dimensions_from_sps():
+    for w, h in ((1920, 1080), (1366, 768), (2560, 1440)):
+        raw = subprocess.run(V.build_cmd(FFMPEG, "libx264", source=["-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=5"],
+                                         frames=2), capture_output=True).stdout
+        init = [e for e in V.FLVParser().feed(raw) if e[0] == "init"][0]
+        assert init[3:] == (w, h), (init[3:], w, h)
+
+
+def test_flv_rejects_garbage():
+    with pytest.raises(ValueError):
+        V.FLVParser().feed(b"NOTFLV" + b"\0" * 20)

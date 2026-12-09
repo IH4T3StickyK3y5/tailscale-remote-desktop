@@ -4,13 +4,13 @@ rd_video.py - hardware H.264 screen streaming for remote_host.py.
 Pipeline (all on the GPU, the CPU barely touches pixels):
     ffmpeg ddagrab (Desktop Duplication, D3D11 frames)
       -> h264_nvenc / h264_amf / h264_qsv (GPU encoder)
-      -> fragmented MP4, one fragment per frame, on stdout
-      -> FMP4Parser here -> ("init", avcC, codec, w, h) + ("frame", key, sample) events
+      -> FLV on stdout (the live-streaming/RTMP container)
+      -> FLVParser here -> ("init", avcC, codec, w, h) + ("frame", key, sample) events
       -> WebSocket -> WebCodecs VideoDecoder in the client.
 
-Fragmented MP4 is used instead of a raw H.264 stream because every box is size-prefixed, so a frame
-is known to be complete the moment its bytes arrive (a raw stream only ends a frame when the NEXT one
-starts, which would stall Eco mode, where the next frame might be seconds away).
+Why FLV: every tag is size-prefixed AND FFmpeg writes each one the moment the frame is encoded.
+Raw H.264 has no frame boundaries; fragmented MP4 (used in v1.3.0-1.3.3) holds every frame until the NEXT
+one arrives (it needs the duration), which froze the picture whenever the screen went quiet.
 
 Needs ffmpeg 6.1+ (ddagrab). `winget install Gyan.FFmpeg` is the easy way.
 """
@@ -35,55 +35,88 @@ DEFAULT_ENCODERS = ["h264_nvenc", "h264_amf", "h264_qsv"]
 # =========================================================================================
 # Fragmented-MP4 parser
 # =========================================================================================
-class FMP4Parser:
-    """Feed it bytes from ffmpeg's stdout; it returns complete events, never partial frames."""
+class FLVParser:
+    """Feed it bytes from ffmpeg's FLV stdout; returns complete events, never partial frames.
+    Handles legacy AVC tags (CodecID 7) and Enhanced-RTMP ones (FourCC 'avc1')."""
 
     def __init__(self):
         self.buf = bytearray()
+        self.header_done = False
         self.nal_len = 4
         self.inited = False
 
     def feed(self, data: bytes) -> list:
         self.buf += data
         out = []
-        while len(self.buf) >= 8:
-            size, typ = struct.unpack(">I4s", self.buf[:8])
-            hdr = 8
-            if size == 1:  # 64-bit size
-                if len(self.buf) < 16:
-                    break
-                size = struct.unpack(">Q", self.buf[8:16])[0]
-                hdr = 16
-            elif size == 0:  # "to end of file": never happens for fragments, wait for more
+        if not self.header_done:
+            if len(self.buf) < 13:
+                return out
+            if self.buf[:3] != b"FLV":
+                raise ValueError("not an FLV stream")
+            hlen = struct.unpack(">I", self.buf[5:9])[0]
+            if len(self.buf) < hlen + 4:
+                return out
+            del self.buf[:hlen + 4]  # header + PreviousTagSize0
+            self.header_done = True
+        while len(self.buf) >= 11:
+            ttype = self.buf[0] & 0x1F
+            size = int.from_bytes(self.buf[1:4], "big")
+            total = 11 + size + 4
+            if len(self.buf) < total:
                 break
-            if size < hdr or len(self.buf) < size:
-                break
-            box = bytes(self.buf[:size])
-            del self.buf[:size]
-            if typ == b"moov":
-                ev = self._init(box)
+            body = bytes(self.buf[11:11 + size])
+            del self.buf[:total]
+            if ttype == 9 and body:
+                ev = self._video(body)
                 if ev:
                     out.append(ev)
-            elif typ == b"mdat" and self.inited:
-                sample = strip_parameter_sets(box[hdr:], self.nal_len)
-                if sample:
-                    out.append(("frame", self._is_key(sample), sample))
         return out
 
-    def _init(self, moov: bytes):
-        i = moov.find(b"avc1")
-        j = moov.find(b"avcC")
-        if i < 4 or j < 4:
+    def _video(self, b: bytes):
+        first = b[0]
+        if first & 0x80:  # Enhanced RTMP: [frametype|packettype][fourcc]...
+            ftype, ptype, fourcc = (first >> 4) & 0x07, first & 0x0F, b[1:5]
+            if fourcc != b"avc1":
+                return None
+            if ptype == 0:
+                return self._init(b[5:])
+            if ptype in (1, 3):
+                payload = b[8:] if ptype == 1 else b[5:]
+                return self._frame(payload, ftype == 1)
             return None
-        width, height = struct.unpack(">HH", moov[i - 4 + 32:i - 4 + 36])
-        csize = struct.unpack(">I", moov[j - 4:j])[0]
-        avcc = moov[j + 4:j - 4 + csize]
+        ftype, codec = first >> 4, first & 0x0F
+        if codec != 7 or len(b) < 5:
+            return None
+        if b[1] == 0:
+            return self._init(b[5:])
+        if b[1] == 1:
+            return self._frame(b[5:], ftype == 1)
+        return None
+
+    def _init(self, avcc: bytes):
         if len(avcc) < 7:
             return None
         self.nal_len = (avcc[4] & 0x03) + 1
         self.inited = True
         codec = "avc1.%02X%02X%02X" % (avcc[1], avcc[2], avcc[3])
-        return ("init", avcc_no_reorder(avcc), codec, width, height)
+        w = h = 0
+        try:
+            n = avcc[5] & 0x1F
+            if n:
+                ln = struct.unpack(">H", avcc[6:8])[0]
+                info = sps_reorder_info(avcc[8:8 + ln])
+                w, h = info["width"], info["height"]
+        except (IndexError, ValueError, struct.error, KeyError):
+            pass
+        return ("init", avcc_no_reorder(avcc), codec, w, h)
+
+    def _frame(self, sample: bytes, key_flag: bool):
+        if not self.inited:
+            return None
+        sample = strip_parameter_sets(sample, self.nal_len)
+        if not sample:
+            return None
+        return ("frame", key_flag or self._is_key(sample), sample)
 
     def _is_key(self, sample: bytes) -> bool:
         p, n = 0, self.nal_len
@@ -188,10 +221,11 @@ def sps_reorder_info(sps_nal: bytes) -> dict:
     info = {"profile": br.u(8)}
     br.u(16)
     br.ue()
+    cf, sep = 1, 0
     if info["profile"] in _HIGH_PROFILES:
         cf = br.ue()
         if cf == 3:
-            br.u(1)
+            sep = br.u(1)
         br.ue()
         br.ue()
         br.u(1)
@@ -215,14 +249,20 @@ def sps_reorder_info(sps_nal: bytes) -> dict:
             br.se()
     info["num_ref"] = br.ue()
     br.u(1)
-    br.ue()
-    br.ue()
-    if not br.u(1):
+    wmbs = br.ue() + 1
+    hmaps = br.ue() + 1
+    frame_mbs_only = br.u(1)
+    if not frame_mbs_only:
         br.u(1)
     br.u(1)
+    crop = [0, 0, 0, 0]
     if br.u(1):
-        for _ in range(4):
-            br.ue()
+        crop = [br.ue() for _ in range(4)]
+    chroma = 0 if sep else cf
+    cux = 1 if chroma in (0, 3) else 2
+    cuy = (1 if chroma in (0, 2, 3) else 2) * (2 - frame_mbs_only)
+    info["width"] = wmbs * 16 - cux * (crop[0] + crop[1])
+    info["height"] = (2 - frame_mbs_only) * hmaps * 16 - cuy * (crop[2] + crop[3])
     info["vui_pos"] = br.p
     info["vui"] = bool(br.u(1))
     info["restriction"], info["reorder"] = False, None
@@ -355,12 +395,12 @@ def kbps_for_quality(q: int) -> int:
 def build_cmd(ffmpeg: str, encoder: str, output_idx: int = 0, fps: int = 30, kbps: int = 8000,
               source: list | None = None, frames: int | None = None, to_null: bool = False) -> list:
     """source overrides the ddagrab input (tests use lavfi testsrc + libx264)."""
-    # Constant frame rate on purpose (ddagrab's default dup_frames=1). With dup_frames=0 frames only come when the
-    # screen changes, and the fragmented-MP4 muxer holds each frame until the NEXT one arrives (it needs the
-    # duration), so a quiet screen showed an old picture or nothing at all (v1.3.0-1.3.2 "frozen" bug).
-    # Unchanged frames cost the GPU encoder almost nothing and are a few hundred bytes each.
+    # dup_frames=0: a frame only when the screen changes, so a still screen costs nothing. Safe now that the
+    # output is FLV, which writes every frame immediately (fragmented MP4 held each one until the next arrived:
+    # the v1.3.0-1.3.2 frozen picture). frames= (probe) uses the default so a still screen still yields frames.
     src = source or ["-f", "lavfi", "-i",
-                     f"ddagrab=output_idx={int(output_idx)}:framerate={int(fps)}:draw_mouse=0"]
+                     f"ddagrab=output_idx={int(output_idx)}:framerate={int(fps)}:draw_mouse=0"
+                     + ("" if frames else ":dup_frames=0")]
     rate = [f"-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.5)}k", "-bufsize", f"{kbps}k"]
     enc = {
         "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
@@ -377,8 +417,8 @@ def build_cmd(ffmpeg: str, encoder: str, output_idx: int = 0, fps: int = 30, kbp
         cmd += ["-frames:v", str(frames)]
     if to_null:
         return cmd + ["-f", "null", "-"]
-    return cmd + ["-fps_mode", "passthrough", "-f", "mp4",
-                  "-movflags", "empty_moov+default_base_moof+frag_every_frame", "-flush_packets", "1", "pipe:1"]
+    return cmd + ["-fps_mode", "passthrough", "-f", "flv", "-flvflags", "no_duration_filesize",
+                  "-flush_packets", "1", "pipe:1"]
 
 
 def probe(ffmpeg: str | None, encoders: list[str] | None = None, timeout: float = 20) -> dict:
@@ -429,7 +469,7 @@ class VideoStream:
         return self
 
     def _read(self):
-        parser = FMP4Parser()
+        parser = FLVParser()
         out = self.proc.stdout
         try:
             while True:
