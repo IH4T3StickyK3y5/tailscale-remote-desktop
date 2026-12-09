@@ -1,0 +1,19 @@
+# Exact versions the app is built and tested with. build_apps.bat and RemoteDesktop.bat install these.
+# Dependabot opens a pull request when one needs updating; merge it only if the tests pass.
+
+# Host
+fastapi==0.166.0
+uvicorn==0.56.0
+websockets==17.4
+mss==10.2.0
+pillow==13.0.0
+pystray==0.19.5
+
+# Both
+pyperclip==1.11.0
+
+# Client window
+pywebview==6.2.1
+
+# Building the exe
+pyinstaller==6.22.3

@@ -241,7 +241,7 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 ## 🧪 Development & tests
 
 ```bash
-pip install pytest pillow              # + ffmpeg, node + `npm i playwright` and Chrome for the full set
+pip install -r requirements-dev.txt    # + ffmpeg, node + `npm i playwright` and Chrome for the full set
 python -m pytest
 ```
 - **`tests/`** runs everything that doesn't need Windows. Tailscale, FastAPI, the screen and input are stubbed, but the logic is real: allowlists, tokens, local-user priority, the updater (against a fake GitHub with redirects), the tray menu, and key capture.
@@ -292,6 +292,7 @@ Version history: [CHANGELOG.md](CHANGELOG.md)
 | `rd_common.py` | Shared code: Tailscale lookup, low-level hooks, updater, key map |
 | `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, FLV stream parser |
 | `tests/`, `pytest.ini`, `.github/workflows/tests.yml` | Test suite + CI |
+| `requirements.txt` / `requirements-dev.txt` | Exact package versions for the app / the tests (kept current by Dependabot) |
 | `build_apps.bat` | Builds `RemoteDesktop.exe` (+ v1.3-compatible copies) and `SHA256SUMS.txt` |
 | `RemoteDesktop.bat` / `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |
 | `RemoteClient_EdgeApp.bat` | Client with no install (Edge app mode) |

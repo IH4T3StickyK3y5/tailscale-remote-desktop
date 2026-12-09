@@ -30,7 +30,7 @@ if errorlevel 1 (
 
 echo.
 echo === Installing build dependencies ===
-%PY% -m pip install --upgrade pyinstaller pystray fastapi uvicorn websockets mss pillow pyperclip pywebview || goto depfail
+%PY% -m pip install -r requirements.txt || goto depfail
 
 echo.
 echo === Building RemoteDesktop.exe ===

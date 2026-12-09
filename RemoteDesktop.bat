@@ -17,7 +17,7 @@ if not defined PY (
 %PY% -c "import fastapi, uvicorn, websockets, mss, PIL, pyperclip, pystray, webview" >nul 2>nul
 if errorlevel 1 (
   echo Installing dependencies...
-  %PY% -m pip install --upgrade fastapi uvicorn websockets mss pillow pyperclip pystray pywebview
+  %PY% -m pip install -r requirements.txt
   if errorlevel 1 ( echo [!] pip install failed. & pause & exit /b 1 )
 )
 

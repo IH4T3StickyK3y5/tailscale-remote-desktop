@@ -1,0 +1,3 @@
+# What the test suite (and GitHub Actions) needs. The rest of the app is stubbed in tests/.
+pytest==9.2.0
+pillow==13.0.0
