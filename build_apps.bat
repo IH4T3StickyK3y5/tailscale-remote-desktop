@@ -8,12 +8,13 @@ rem   RemoteClient.exe    identical copy  - lets v1.3.x client updaters install 
 rem   SHA256SUMS.txt      the in-app updater verifies downloads with it
 rem Upload all four to the release.
 rem To build with a specific Python:  set BUILD_PY=py -3.13   (then run this script)
+rem GitHub Actions runs this too (.github/workflows/build.yml); CI=true skips the pauses.
 
 set "PY="
 if defined BUILD_PY set "PY=%BUILD_PY%"
 if not defined PY ( where py >nul 2>nul && set "PY=py -3" )
 if not defined PY ( where python >nul 2>nul && set "PY=python" )
-if not defined PY ( echo [!] Python 3 not found. & pause & exit /b 1 )
+if not defined PY ( echo [!] Python 3 not found. & exit /b 1 )
 echo Using: %PY%
 %PY% --version
 
@@ -49,6 +50,7 @@ powershell -NoProfile -Command "Get-ChildItem dist\*.exe | Get-FileHash -Algorit
 type dist\SHA256SUMS.txt
 echo.
 echo Done. Upload all 4 files in %~dp0dist to the release.
+if defined CI exit /b 0
 explorer "%~dp0dist"
 pause
 exit /b 0
@@ -59,11 +61,11 @@ echo [!] pip install failed. pywebview depends on pythonnet, which can lag behin
 echo     If that's the cause, install an older Python from python.org and run:
 echo         set BUILD_PY=py -3.13
 echo         build_apps.bat
-pause
+if not defined CI pause
 exit /b 1
 
 :fail
 echo.
 echo [!] Build failed - see the output above.
-pause
+if not defined CI pause
 exit /b 1

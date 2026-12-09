@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+**Releases are built by GitHub.** Publish a release with a matching tag and no files: the `build` workflow builds `RemoteDesktop.exe` on Windows, self-tests it, attaches the four files and records signed build provenance (`gh attestation verify`). `build_apps.bat` still works locally and is what the workflow runs.
+
 ## v1.4.1
 **Fixed: the frozen H.264 picture (the actual root cause)**
 - When the laptop falls behind (a busy link, a video playing at full bitrate), the host skips frames until the next keyframe so the picture can catch up cleanly.

@@ -1,0 +1,84 @@
+name: build
+
+# Builds RemoteDesktop.exe on GitHub's Windows machines.
+#  - Publish a release (tag vX.Y.Z)  -> builds, self-tests, and attaches the 4 files to that release.
+#  - Actions tab > build > Run workflow  -> builds and self-tests; the files are a downloadable artifact.
+# Every build gets a signed provenance record, so anyone can check an exe was built from this repo:
+#   gh attestation verify RemoteDesktop.exe --repo <owner>/<repo>
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write        # attach files to the release
+      id-token: write        # provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Release tag must match the app version
+        if: github.event_name == 'release'
+        shell: pwsh
+        run: |
+          $ver = python -c "import re;print(re.search(r'__version__ = \x22([^\x22]+)', open('rd_common.py').read()).group(1))"
+          $tag = "${{ github.event.release.tag_name }}" -replace '^v\.?', ''
+          if ($ver -ne $tag) { Write-Error "Tag $tag doesn't match __version__ $ver in rd_common.py. Bump the version, push, and re-create the release."; exit 1 }
+          "Version $ver"
+
+      - name: Build (same script as a local build)
+        shell: cmd
+        env:
+          BUILD_PY: python
+        run: build_apps.bat
+
+      - name: Self-test the exe (starts, has every module, right version)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "selftest.txt"
+          $p = Start-Process dist\RemoteDesktop.exe -ArgumentList "--selftest", "`"$out`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $out)) { Write-Error "Self-test failed (exit $($p.ExitCode))"; exit 1 }
+          $ver = (Get-Content $out -Raw).Trim()
+          "Self-test OK: v$ver"
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/RemoteDesktop.exe
+            dist/RemoteHost.exe
+            dist/RemoteClient.exe
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist\RemoteDesktop.exe dist\RemoteHost.exe dist\RemoteClient.exe dist\SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+
+      - name: Keep the files (manual runs)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteDesktop-${{ github.sha }}
+          path: dist/
+          retention-days: 14

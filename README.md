@@ -74,7 +74,15 @@ Changed your mind? The window's **This PC** section turns hosting on or off, and
 
 ## 🔨 Building the apps
 
-On the gaming PC, in the source folder:
+**Automatic (recommended):** publish a release on GitHub with a tag that matches the version in `rd_common.py` (e.g. `v1.4.2`) and **don't attach any files**. The **build** workflow builds the exe on GitHub's Windows machines, self-tests it and attaches all four files to the release within about 5 minutes. Check the **Actions** tab for progress. Each build also gets a provenance record, so anyone can confirm an exe came from this repo:
+
+```bat
+gh attestation verify RemoteDesktop.exe --repo IH4T3StickyK3y5/tailscale-remote-desktop
+```
+
+To try a build without releasing: **Actions → build → Run workflow**. The files appear as a download on the run's page.
+
+**Locally**, on a Windows PC, in the source folder:
 
 ```bat
 build_apps.bat
@@ -292,6 +300,7 @@ Version history: [CHANGELOG.md](CHANGELOG.md)
 | `rd_common.py` | Shared code: Tailscale lookup, low-level hooks, updater, key map |
 | `rd_video.py` | Hardware H.264: FFmpeg ddagrab + GPU encoder, FLV stream parser |
 | `tests/`, `pytest.ini`, `.github/workflows/tests.yml` | Test suite + CI |
+| `.github/workflows/build.yml` | Builds the exe on GitHub and attaches it to each release |
 | `requirements.txt` / `requirements-dev.txt` | Exact package versions for the app / the tests (kept current by Dependabot) |
 | `build_apps.bat` | Builds `RemoteDesktop.exe` (+ v1.3-compatible copies) and `SHA256SUMS.txt` |
 | `RemoteDesktop.bat` / `StartRemoteHost.bat` / `RemoteClient.bat` | Run from source |
