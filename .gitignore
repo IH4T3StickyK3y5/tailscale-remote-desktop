@@ -13,3 +13,4 @@ SHA256SUMS.txt
 *.old*.exe
 node_modules/
 .pytest_cache/
+client_prefs.json

@@ -1,7 +1,25 @@
 # Changelog
 
-## Unreleased
-**Releases are built by GitHub.** Publish a release with a matching tag and no files: the `build` workflow builds `RemoteDesktop.exe` on Windows, self-tests it, attaches the four files and records signed build provenance (`gh attestation verify`). `build_apps.bat` still works locally and is what the workflow runs.
+## v1.5.0
+**Automatic bitrate**
+- H.264 no longer streams at one fixed bitrate. The host watches how many frames are waiting for the laptop, how long acknowledgements take, and frames it had to skip, and steps the bitrate down by 40% (at most every 3 s) when the link can't keep up. After 10 s of a healthy link it climbs back by 35% (at most every 12 s), never above the **Quality** setting, which is now the ceiling.
+- Each change restarts the encoder (about half a second), which is why it drops fast and climbs slowly.
+- The bitrate a device settles on is remembered, so the next session starts there instead of at the top.
+
+**The PC's real pointer**
+- Over the remote screen your pointer now takes the PC's actual shape (arrow, I-beam, resize, hand, busy...) and disappears when the PC hides it (games, video players). With your pointer off the screen, the shape is drawn where the PC's pointer is, instead of the yellow dot.
+- Each shape is sent once per session as a small PNG, then by id. Inverting pointers such as the text I-beam are drawn black with a white outline so they show on any background.
+
+**Settings remembered per device**
+- Mode, Quality, Monitor, Scale and Video are saved on the host for each device that connects (`client_prefs.json` in the host's data folder), and restored when that device connects again. A remembered monitor that no longer exists falls back to monitor 1.
+
+**Connection readout**
+- Next to the fps: latency (measured every 2 s) and whether Tailscale is connecting **direct** or **relayed** through a DERP server, in amber when relayed or slow. The tooltip adds the current bitrate and frames skipped to catch up.
+
+**Releases are built by GitHub**
+- Publish a release with a matching tag and no files: the `build` workflow builds `RemoteDesktop.exe` on Windows, self-tests it, attaches the four files and records signed build provenance (`gh attestation verify`). `build_apps.bat` still works locally and is what the workflow runs.
+
+**Tests:** 80 (new: cursor bitmaps incl. inverting pointers, bitrate stepping, bitrate restart and memory, per-device settings, Tailscale direct/relayed, ping; browser: pointer shape, hidden pointer, connection readout).
 
 ## v1.4.1
 **Fixed: the frozen H.264 picture (the actual root cause)**

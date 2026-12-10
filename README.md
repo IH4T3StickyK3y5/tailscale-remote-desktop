@@ -9,7 +9,7 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
   window: picks the PC by its Tailscale name        finds its own Tailscale IP
 ```
 
-> **Current version: v1.4.1**: fixes the frozen H.264 picture at its root (the GPU encoder wasn't making restartable keyframes). v1.4.0 made it **one app** for both sides: every PC runs `RemoteDesktop.exe`; turn hosting on for the PCs you want to reach.
+> **Current version: v1.5.0**: the video now adjusts its bitrate to your connection, you see the PC's real pointer, each device's settings are remembered, and the toolbar shows latency and whether Tailscale is connecting directly.
 
 ---
 
@@ -33,6 +33,10 @@ Built to watch and control a busy gaming/dev PC (Roblox Studio, Blender, Claude.
 | | |
 |---|---|
 | **Hardware H.264 video** | The PC's GPU captures and encodes the screen (NVIDIA NVENC, AMD AMF or Intel Quick Sync via FFmpeg), so it's smooth at 30 fps, sharp and light on bandwidth, and the CPU barely works. A still screen sends nothing. Falls back to JPEG automatically. |
+| **Automatic bitrate** | The video steps its bitrate down quickly when the connection can't keep up and climbs back once it's healthy, never above the **Quality** setting. The level it settles on is remembered for next time. |
+| **The PC's real pointer** | Over the remote screen, your pointer takes the PC's shape: arrow, text I-beam, resize arrows, hand, or hidden when a game or video player hides it. |
+| **Settings remembered per device** | Mode, Quality, Monitor, Scale and Video are saved on each PC for each device that connects, so your laptop gets back what it last used on that PC. |
+| **Connection readout** | Latency, and whether Tailscale is connecting **directly** or **relayed** through a DERP server (amber), next to the fps. Hover it for the current bitrate and skipped frames. |
 | **Linked to Tailscale** | The host detects its own Tailscale IP. The client lists your tailnet devices and saves them **by name**, so nothing stores an IP and an IP change doesn't break anything. |
 | **Key capture (like VMware)** | Click the remote screen and **every** key goes to the PC: Win, Alt+Tab, Ctrl+Esc and so on. **Left Ctrl + Left Alt** gives the keyboard back. |
 | **The person at the PC wins** | If someone uses the PC's own mouse or keyboard, remote input pauses until they stop, and the client shows a banner. |
@@ -133,7 +137,7 @@ This writes **`RemoteDesktop.exe`**, two identical copies named `RemoteHost.exe`
 | **Clipboard ▾** | Send your clipboard to the PC · Get the PC's clipboard · **Auto clip** (Ctrl+V pushes, Ctrl+C pulls; app or Edge launcher) |
 | **Disconnect** | Ends the session, then Reconnect, Log out, or back to **Hosts** |
 
-The status on the right shows live **fps**, **KB/s** and the video path (e.g. `H.264 nvenc`). On narrow windows the badges shrink to icons.
+The status on the right shows live **fps**, **KB/s**, the video path (e.g. `H.264 nvenc`), then the **connection**: round-trip latency and `direct` or `relayed (lhr)`. It turns amber when relayed or above 120 ms, red above 250 ms. Hover it for the video bitrate (it adjusts itself, up to the Quality setting) and how many frames were skipped to catch up. On narrow windows the badges shrink to icons.
 An amber **Local user active** badge means someone is using the PC itself, so your input is paused.
 
 > Ctrl+Alt+Del can't be captured or sent (Windows reserves it), so **Keys → Lock PC** and **Task Manager** cover the usual reasons for it. AltGr (right Alt) does **not** release capture, so UK/EU characters still work.
@@ -228,6 +232,7 @@ The traffic itself is already end-to-end encrypted by Tailscale (WireGuard). The
 | Video says **JPEG (No hardware H.264 encoder worked)** | Update your GPU driver. Check the log for each encoder's error. Older GPUs (pre-2014) may lack H.264 encode |
 | Status shows **JPEG** in a browser | Expected: browsers only allow H.264 decoding on HTTPS or localhost. Use RemoteClient.exe or the Edge launcher |
 | H.264 shows the wrong monitor | Set `ddagrab_output_map` in the config (see above) |
+| Choppy, and the readout says **relayed** | Tailscale couldn't connect the two devices directly, so traffic goes through a relay server. Usually a strict router or mobile network: enabling UPnP on the router, or `tailscale netcheck` on both PCs, helps find why. Lowering **Quality** helps meanwhile |
 | Picture stuck while input still works, `0 KB/s` (H.264) | Fixed in v1.4.1. **Update the host**: the fix is on the PC side. Still happening? Run `tools\video_test.bat` on the host and open an issue with its `summary.txt` |
 | Picture freezes for a moment, then jumps | The link or decoder fell behind, so the host skipped to the next keyframe (≤ 2 s). Lower **Q** or use Eco |
 | "Tailscale: not detected" in the tray | Tailscale isn't running or signed in on the PC. The host still works, but can't name devices |

@@ -81,7 +81,7 @@ from rd_video import VideoStream, build_cmd, find_ffmpeg, kbps_for_quality, prob
 from rd_common import (GITHUB_REPO, SCANCODES, STOP_REQUEST, VK_FALLBACK, LowLevelHook, UpdateError,  # noqa: E402
                        __version__, can_spawn_roles, check_latest, cleanup_old_versions, download_asset, launch,
                        mark_ready, new_token, self_test, spawn_role, swap_back, swap_in, tailscale_lookup_ip,
-                       tailscale_peers, tailscale_self, update_asset, wait_ready)
+                       tailscale_path, tailscale_peers, tailscale_self, update_asset, wait_ready)
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "remote_host_config.json"
@@ -332,6 +332,173 @@ else:
 
 
 # =========================================================================================
+# Cursor shapes: the real Windows pointer (arrow, I-beam, resize...) as a PNG for the client
+# =========================================================================================
+def cursor_rgba(w: int, h: int, mask: bytes, mask_stride: int, color: bytes | None) -> bytes:
+    """Windows cursor bitmaps -> straight RGBA.
+    mask: 1 bpp, top-down, rows padded to mask_stride bytes. For a colour cursor it is the w x h AND mask;
+    for a monochrome one it is w x 2h: AND mask on top, XOR mask below.
+    color: 32 bpp BGRA top-down (colour cursors only).
+    Monochrome 'invert screen' pixels (the I-beam) can't be shown as an image: they become black with a white
+    outline, which reads on any background."""
+    def bit(row: int, x: int) -> int:
+        return (mask[row * mask_stride + (x >> 3)] >> (7 - (x & 7))) & 1
+
+    out = bytearray(w * h * 4)
+    if color is not None:
+        has_alpha = any(color[i] for i in range(3, len(color), 4))
+        for y in range(h):
+            for x in range(w):
+                i = (y * w + x) * 4
+                b, g, r, a = color[i:i + 4]
+                if not has_alpha:
+                    a = 0 if bit(y, x) else 255
+                if a and has_alpha and a < 255:  # premultiplied -> straight
+                    r, g, b = (min(255, c * 255 // a) for c in (r, g, b))
+                out[i:i + 4] = bytes((r, g, b, a))
+        return bytes(out)
+    invert = set()
+    for y in range(h):
+        for x in range(w):
+            i = (y * w + x) * 4
+            a_, x_ = bit(y, x), bit(y + h, x)
+            if not a_:
+                out[i:i + 4] = b"\xff\xff\xff\xff" if x_ else b"\x00\x00\x00\xff"
+            elif x_:
+                out[i:i + 4] = b"\x00\x00\x00\xff"
+                invert.add((x, y))
+    for (x, y) in invert:
+        for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+            if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in invert:
+                j = (ny * w + nx) * 4
+                if out[j + 3] == 0:
+                    out[j:j + 4] = b"\xff\xff\xff\xff"
+    return bytes(out)
+
+
+def cursor_png(w: int, h: int, rgba: bytes) -> str:
+    buf = io.BytesIO()
+    img = Image.frombytes("RGBA", (w, h), rgba)
+    bbox = img.getbbox()
+    if bbox is None:
+        return ""
+    img.save(buf, "PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+class _NoCursors:
+    def current(self):
+        return None
+
+
+if IS_WIN:
+    class _CURSORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hCursor", wintypes.HANDLE),
+                    ("ptScreenPos", wintypes.POINT)]
+
+    class _ICONINFO(ctypes.Structure):
+        _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD), ("yHotspot", wintypes.DWORD),
+                    ("hbmMask", wintypes.HBITMAP), ("hbmColor", wintypes.HBITMAP)]
+
+    class _BITMAP(ctypes.Structure):
+        _fields_ = [("bmType", wintypes.LONG), ("bmWidth", wintypes.LONG), ("bmHeight", wintypes.LONG),
+                    ("bmWidthBytes", wintypes.LONG), ("bmPlanes", wintypes.WORD), ("bmBitsPixel", wintypes.WORD),
+                    ("bmBits", ctypes.c_void_p)]
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD)]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 2)]
+
+    class Win32Cursors:
+        """current() -> ('none',) while the cursor is hidden, else (key, png_b64, hot_x, hot_y), shapes cached by
+        handle. Any failure -> None, and the client falls back to its own pointer."""
+
+        def __init__(self):
+            u, g = _user32, ctypes.WinDLL("gdi32", use_last_error=True)
+            u.GetCursorInfo.argtypes = (ctypes.POINTER(_CURSORINFO),)
+            u.GetIconInfo.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ICONINFO))
+            u.GetDC.restype = wintypes.HDC
+            u.GetDC.argtypes = (wintypes.HWND,)
+            u.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+            g.GetObjectW.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p)
+            g.GetDIBits.argtypes = (wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                    ctypes.POINTER(_BITMAPINFO), wintypes.UINT)
+            g.DeleteObject.argtypes = (wintypes.HANDLE,)
+            self.u, self.g = u, g
+            self.cache: dict = {}
+
+        def _bits(self, hdc, hbm, w, h, bpp):
+            bi = _BITMAPINFO()
+            bi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bi.bmiHeader.biWidth, bi.bmiHeader.biHeight = w, -h  # top-down
+            bi.bmiHeader.biPlanes, bi.bmiHeader.biBitCount = 1, bpp
+            stride = ((w * bpp + 31) // 32) * 4
+            buf = ctypes.create_string_buffer(stride * h)
+            if self.g.GetDIBits(hdc, hbm, 0, h, buf, ctypes.byref(bi), 0) != h:
+                raise OSError("GetDIBits failed")
+            return buf.raw, stride
+
+        def _shape(self, handle):
+            ii = _ICONINFO()
+            if not self.u.GetIconInfo(handle, ctypes.byref(ii)):
+                return None
+            hdc = self.u.GetDC(None)
+            try:
+                bm = _BITMAP()
+                self.g.GetObjectW(ii.hbmMask, ctypes.sizeof(bm), ctypes.byref(bm))
+                w, mh = bm.bmWidth, bm.bmHeight
+                if not (0 < w <= 256 and 0 < mh <= 512):
+                    return None
+                if ii.hbmColor:
+                    h = mh
+                    mask, stride = self._bits(hdc, ii.hbmMask, w, h, 1)
+                    color, _ = self._bits(hdc, ii.hbmColor, w, h, 32)
+                else:
+                    h = mh // 2
+                    mask, stride = self._bits(hdc, ii.hbmMask, w, mh, 1)
+                    color = None
+                png = cursor_png(w, h, cursor_rgba(w, h, mask, stride, color))
+                return (f"c{len(self.cache) + 1}", png, int(ii.xHotspot), int(ii.yHotspot)) if png else ("none",)
+            finally:
+                self.u.ReleaseDC(None, hdc)
+                for hbm in (ii.hbmMask, ii.hbmColor):
+                    if hbm:
+                        self.g.DeleteObject(hbm)
+
+        def current(self):
+            ci = _CURSORINFO()
+            ci.cbSize = ctypes.sizeof(ci)
+            if not self.u.GetCursorInfo(ctypes.byref(ci)):
+                return None
+            if not ci.flags & 1 or not ci.hCursor:  # CURSOR_SHOWING
+                return ("none",)
+            h = ci.hCursor
+            if h not in self.cache:
+                try:
+                    shape = self._shape(h)
+                except Exception as e:
+                    log.debug("cursor shape failed: %s", e)
+                    shape = None
+                if len(self.cache) > 200:
+                    self.cache.clear()
+                self.cache[h] = shape
+            return self.cache[h]
+
+    try:
+        CURSORS = Win32Cursors()
+    except Exception:  # never fatal: the client just keeps its own pointer
+        CURSORS = _NoCursors()
+else:
+    CURSORS = _NoCursors()
+
+
+# =========================================================================================
 # Screen capture (mss is thread-local on Windows -> one dedicated thread owns it)
 # =========================================================================================
 class Capturer:
@@ -444,6 +611,101 @@ VIDEO_MAX_INFLIGHT = 12   # unacked frames before the host skips to a keyframe (
 VIDEO_KEY_WAIT = 1.0      # ...and if no keyframe arrives this long after that, restart the stream
 
 
+class BitrateController:
+    """Automatic H.264 bitrate. The Quality slider sets the ceiling; this finds what the link can carry.
+    Signals: frames waiting for the client's ack (queueing), ack round-trip, and frames the host had to drop.
+    Changing the bitrate means restarting FFmpeg (~0.5 s), so it steps down fast and climbs back slowly."""
+    MIN_KBPS = 1200
+    DOWN_EVERY = 3.0      # s between step-downs
+    UP_AFTER = 10.0       # s of a healthy link before stepping up
+    UP_EVERY = 12.0       # s between step-ups
+
+    def __init__(self, max_kbps: int, start_kbps: int | None = None):
+        self.max = int(max_kbps)
+        self.kbps = min(self.max, int(start_kbps)) if start_kbps else self.max
+        self.kbps = max(self.MIN_KBPS, self.kbps) if self.max >= self.MIN_KBPS else self.max
+        self.last_change = float("-inf")
+        self.good_since: float | None = None
+        self.last_dropped = 0
+
+    def set_max(self, max_kbps: int) -> None:
+        """User moved the Quality slider: honour it straight away."""
+        self.max = self.kbps = int(max_kbps)
+        self.good_since = None
+
+    def reset_clock(self, now: float) -> None:
+        self.last_change = now
+        self.good_since = None
+
+    def tick(self, now: float, rtt: float, inflight: int, dropped_total: int) -> int | None:
+        """New bitrate to switch to, or None to stay."""
+        dropped = dropped_total - self.last_dropped
+        self.last_dropped = dropped_total
+        congested = dropped > 0 or inflight >= 8 or rtt > 0.35
+        healthy = not dropped and inflight <= 3 and rtt < 0.15
+        if congested:
+            self.good_since = None
+            if self.kbps > self.MIN_KBPS and now - self.last_change >= self.DOWN_EVERY:
+                self.kbps = max(self.MIN_KBPS, int(self.kbps * 0.6))
+                self.last_change = now
+                return self.kbps
+            return None
+        if not healthy:
+            self.good_since = None
+            return None
+        if self.good_since is None:
+            self.good_since = now
+        if (self.kbps < self.max and now - self.good_since >= self.UP_AFTER
+                and now - self.last_change >= self.UP_EVERY):
+            self.kbps = min(self.max, int(self.kbps * 1.35))
+            self.last_change, self.good_since = now, None
+            return self.kbps
+        return None
+
+
+class ClientPrefs:
+    """Per-device settings (mode, quality, scale, monitor, video), remembered on this host, so each laptop/phone
+    gets back what it last used here, plus the bitrate the link last settled on."""
+    KEYS = ("mode", "quality", "scale", "monitor", "video", "kbps")
+
+    def __init__(self, path: Path):
+        self.path, self.lock = path, threading.Lock()
+        try:
+            self.data = json.loads(path.read_text("utf-8"))
+            if not isinstance(self.data, dict):
+                self.data = {}
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, who: str) -> dict:
+        with self.lock:
+            return dict(self.data.get(who) or {})
+
+    def update(self, who: str, **kv) -> None:
+        with self.lock:
+            cur = self.data.setdefault(who, {})
+            cur.update({k: v for k, v in kv.items() if k in self.KEYS and v is not None})
+            if len(self.data) > 100:  # bounded: oldest entries go first
+                for k in list(self.data)[:-100]:
+                    del self.data[k]
+            try:
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.data, indent=1), "utf-8")
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log.debug("couldn't save client prefs: %s", e)
+
+
+PREFS: ClientPrefs | None = None
+
+
+def prefs() -> ClientPrefs:
+    global PREFS
+    if PREFS is None:
+        PREFS = ClientPrefs(DATA_DIR / "client_prefs.json")
+    return PREFS
+
+
 class Session:
     def __init__(self, ws: WebSocket, cfg: dict, ip: str):
         self.ws, self.cfg, self.ip = ws, cfg, ip
@@ -475,6 +737,30 @@ class Session:
         self.last_keyreq = 0.0
         self.v_started = 0.0
         self.v_recoveries: collections.deque = collections.deque(maxlen=4)
+        self.v_dropped = 0
+        self.brc = BitrateController(kbps_for_quality(self.target_q))
+        self.net = {"path": None, "relay": ""}
+        self.shapes_sent: set = set()
+        self._net_at = float("-inf")
+
+    def apply_prefs(self):
+        """Settings this device last used on this host (per-host settings, from the client's point of view)."""
+        p = prefs().get(self.name)
+        if p.get("mode") in ("eco", "auto", "normal"):
+            self.mode = p["mode"]
+        if isinstance(p.get("quality"), int):
+            self.target_q = self.eff_q = min(max(p["quality"], 20), 95)
+        if isinstance(p.get("scale"), (int, float)):
+            self.scale = min(max(float(p["scale"]), 0.25), 1.0)
+        if isinstance(p.get("monitor"), int):
+            self.monitor = max(1, p["monitor"])
+        if p.get("video") in ("auto", "jpeg"):
+            self.codec_pref = p["video"]
+        self.brc = BitrateController(kbps_for_quality(self.target_q), p.get("kbps"))
+
+    def save_prefs(self):
+        prefs().update(self.name, mode=self.mode, quality=self.target_q, scale=self.scale, monitor=self.monitor,
+                       video=self.codec_pref)
 
     # --- helpers ----------------------------------------------------------------------
     def fps(self) -> float:
@@ -522,7 +808,7 @@ class Session:
         return int(self.cfg["eco_fps"] if self.mode == "eco" else self.cfg.get("video_fps", 30))
 
     def video_params(self) -> tuple:
-        return (self.monitor, self.video_fps(), kbps_for_quality(self.target_q))
+        return (self.monitor, self.video_fps(), self.brc.kbps)
 
     def video_reason(self) -> str | None:
         v = RUNTIME.get("video") or {}
@@ -598,7 +884,8 @@ class Session:
                     # which always begins with one.
                     if not self.v_drop:
                         self.v_drop, self.v_drop_since = True, now
-                    elif now - self.v_drop_since > VIDEO_KEY_WAIT and now - self.last_keyreq > 1.0:
+                    self.v_dropped += 1
+                    if now - self.v_drop_since > VIDEO_KEY_WAIT and now - self.last_keyreq > 1.0:
                         self.last_keyreq = now
                         log.info("No keyframe %.1f s after the client fell behind: restarting the stream",
                                  now - self.v_drop_since)
@@ -635,6 +922,7 @@ class Session:
 
     async def send_info(self):
         self.mons = await self.cap.monitors()
+        self.monitor = max(1, min(self.monitor, len(self.mons) or 1))  # a remembered monitor may be gone
         await self.send_json({
             "t": "info", "monitors": self.mons, "monitor": self.monitor, "mode": self.mode,
             "scale": self.scale, "quality": self.target_q, "host": socket.gethostname(),
@@ -719,12 +1007,14 @@ class Session:
                 self.scale = min(max(float(msg["scale"]), 0.25), 1.0)
             if "quality" in msg:
                 self.target_q = self.eff_q = min(max(int(msg["quality"]), 20), 95)
+                self.brc.set_max(kbps_for_quality(self.target_q))
             if "monitor" in msg:
                 self.monitor = max(1, min(int(msg["monitor"]), max(1, len(self.mons))))
                 await self.send_json({"t": "mon", "monitor": self.monitor, **self.mon()})
             if before is None or (self.video and self.video_params() != before):
                 await self.video_restart()
                 await self.send_video_status()
+            await asyncio.to_thread(self.save_prefs)
             self.kick()
         elif t == "pause":
             self.paused = bool(msg.get("v"))
@@ -750,6 +1040,8 @@ class Session:
                 log.warning("clipboard write failed: %s", e)
             if not msg.get("quiet"):
                 await self.send_json({"t": "clip_set_ok", "ok": ok, "n": len(text)})
+        elif t == "ping":  # connection readout: the client times the round trip
+            await self.send_json({"t": "pong", "ts": msg.get("ts")})
         elif t == "refresh":
             await self.send_info()
             self.kick()
@@ -785,9 +1077,35 @@ class Session:
             self.release_all()  # disconnect = never leave Ctrl/Shift/Alt or a mouse button held
 
     # --- outbound ---------------------------------------------------------------------
+    async def send_shape(self, shape):
+        if shape is None:
+            await self.send_json({"t": "cshape", "id": None})  # unknown: client uses its own pointer
+        elif shape[0] == "none":
+            await self.send_json({"t": "cshape", "id": "none"})
+        else:
+            key, png, hx, hy = shape
+            msg = {"t": "cshape", "id": key, "hx": hx, "hy": hy}
+            if key not in self.shapes_sent:
+                self.shapes_sent.add(key)
+                msg["png"] = png
+            await self.send_json(msg)
+
+    async def send_stats(self):
+        now = time.monotonic()
+        if now - self._net_at >= 10:
+            self._net_at = now
+            try:
+                self.net = await asyncio.to_thread(tailscale_path, self.ip)
+            except Exception:
+                self.net = {"path": None, "relay": ""}
+        await self.send_json({"t": "hstats", "kbps": self.brc.kbps if self.video else None, "max": self.brc.max,
+                              "dropped": self.v_dropped, "rtt": round(self.rtt * 1000), **self.net})
+
     async def sender(self):
         loop = asyncio.get_running_loop()
         last_cur = None
+        last_shape = object()
+        last_brc = last_stats = 0.0
         while not self.closed:
             t0 = loop.time()
             if not self.paused:
@@ -808,6 +1126,23 @@ class Session:
                 if cur != last_cur:
                     last_cur = cur
                     await self.send_json({"t": "cur", "x": cur[0], "y": cur[1]})
+                shape = CURSORS.current()
+                if shape != last_shape:
+                    last_shape = shape
+                    await self.send_shape(shape)
+                now = time.monotonic()
+                if self.video is not None and now - last_brc >= 0.5:
+                    last_brc = now
+                    new = self.brc.tick(now, self.rtt, len(self.inflight), self.v_dropped)
+                    if new is not None and self.video is not None:
+                        log.info("Bitrate -> %d kbps for %s (rtt %.0f ms, %d waiting)", new, self.name,
+                                 self.rtt * 1000, len(self.inflight))
+                        await self.video_restart()
+                        self.brc.reset_clock(time.monotonic())
+                        await asyncio.to_thread(prefs().update, self.name, kbps=new)
+                if now - last_stats >= 2.0:
+                    last_stats = now
+                    await self.send_stats()
             interval = 1.0 / max(0.5, self.fps())
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=max(0.0, interval - (loop.time() - t0)))
@@ -825,6 +1160,7 @@ class Session:
                 WATCHER.release()
 
     async def _run(self):
+        await asyncio.to_thread(self.apply_prefs)
         await self.send_info()
         await self.send_json({"t": "mon", "monitor": self.monitor, **self.mon()})
         rd = asyncio.create_task(self.reader())
@@ -1783,7 +2119,8 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #bar label{color:#8b8f98;display:flex;align-items:center;gap:4px}
 #bar input[type=range]{width:80px;padding:0}
 .sep{width:1px;height:18px;background:#30333a}
-#stat{margin-left:auto;color:#7d828c;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#stat{margin-left:auto;color:#7d828c;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;min-width:0;white-space:nowrap}
+#net{color:#7d828c;font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:10px}#net.warn{color:#e0a43a}#net.bad{color:#e06a5a}
 #bar .host{max-width:180px;overflow:hidden;text-overflow:ellipsis}
 #bar #keys{width:78px}
 .dd{position:relative}
@@ -1797,7 +2134,7 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
 #ddClip button{text-align:left;height:28px}
 #bar button.ddb.open{background:#2c3038;border-color:#4a4f59}
 @media (max-width:1000px){.badge .bt{display:none}}
-@media (max-width:820px){#stat{display:none}}
+@media (max-width:820px){#stat{display:none}}@media (max-width:640px){#net{display:none}}
 #dot{width:8px;height:8px;border-radius:50%;background:#c33;display:inline-block;margin-right:4px}
 #wrap{position:absolute;top:var(--bar);left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center}
 #wrap.full{top:0}
@@ -1865,7 +2202,7 @@ html,body{height:100%;margin:0;background:#000;color:#ddd;font:12px system-ui,Se
     </div></div>
   <span id="capBadge" class="badge" title="Keys captured. Click or press Left Ctrl + Left Alt to release">&#9000;<span class="bt"> Captured &middot; L-Ctrl+L-Alt</span></span>
   <span id="localBadge" class="badge" title="Someone is using the PC's own mouse/keyboard, so your input is paused">&#9995;<span class="bt"> Local user active</span></span>
-  <span id="stat">connecting...</span>
+  <span id="stat">connecting...</span><span id="net" title="Connection"></span>
   <button id="disc" class="danger" title="End the session (host stops capturing)">Disconnect</button>
 </div>
 <button id="show" title="Show toolbar">&#9660;</button>
@@ -1881,7 +2218,8 @@ const S = { ws: null, mon: null, frame: null, cursor: null, control: true, autoc
   connected: false, retry: 0, noReconnect: false, frames: 0, bytes: 0, lastStat: performance.now(),
   pendingMove: null, overCanvas: false, wheelX: 0, wheelY: 0, chain: Promise.resolve(), decode: Promise.resolve(),
   dec: null, vts: 0, needKey: true, vlabel: 'JPEG', oneToOne: false, dpr: window.devicePixelRatio || 1,
-  vin: 0, vout: 0, lastIn: 0, lastOut: 0, stalls: [], hwPref: 'no-preference', lastCfg: null };
+  vin: 0, vout: 0, lastIn: 0, lastOut: 0, stalls: [], hwPref: 'no-preference', lastCfg: null,
+  shapes: {}, shape: null, ping: null, hs: null };
 
 // ---------- local clipboard abstraction (pywebview app > secure-context API > manual panel) ----------
 const hasPyApi = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.get_clipboard);
@@ -1906,7 +2244,7 @@ function connect() {
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.binaryType = 'blob';
   S.ws = ws;
-  ws.onopen = async () => { S.connected = true; S.retry = 0; $('dot').style.background = '#3c6'; showMsg('');
+  ws.onopen = async () => { S.connected = true; S.retry = 0; S.ping = null; S.hs = null; S.shapes = {}; S.shape = null; applyCursor(); $('dot').style.background = '#3c6'; showMsg('');
     if (document.hidden) rawSend({t: 'pause', v: true});
     rawSend({t: 'caps', h264: await h264Supported()}); };
   ws.onmessage = (ev) => {
@@ -1915,6 +2253,9 @@ function connect() {
     if (m.t === 'info') onInfo(m);
     else if (m.t === 'mon') { S.mon = m; $('monitor').value = m.monitor; fit(); }
     else if (m.t === 'cur') { S.cursor = m; if (!S.overCanvas) draw(); }
+    else if (m.t === 'cshape') onShape(m);
+    else if (m.t === 'pong') { if (typeof m.ts === 'number') { const r = performance.now() - m.ts; S.ping = S.ping == null ? r : S.ping * 0.7 + r * 0.3; } }
+    else if (m.t === 'hstats') { S.hs = m; showNet(); }
     else if (m.t === 'clip') onClip(m);
     else if (m.t === 'vcfg') configureDecoder(m);
     else if (m.t === 'video') onVideoStatus(m);
@@ -2037,9 +2378,52 @@ function drawCursor() {
   if (!S.cursor || !S.mon || S.overCanvas) return;
   const x = (S.cursor.x - S.mon.left) / S.mon.width * ov.width, y = (S.cursor.y - S.mon.top) / S.mon.height * ov.height;
   if (x < 0 || y < 0 || x > ov.width || y > ov.height) return;
+  const sh = S.shape;
+  if (sh === 'none') return;  // the PC hides its pointer (games, video players)
+  if (sh && sh.img.complete && sh.img.naturalWidth) {  // the real pointer, at the screen's scale
+    const k = ov.width / S.mon.width;
+    octx.drawImage(sh.img, x - sh.hx * k, y - sh.hy * k, sh.img.naturalWidth * k, sh.img.naturalHeight * k);
+    return;
+  }
   const r = 4 * S.dpr;
   octx.beginPath(); octx.arc(x, y, r + S.dpr, 0, 6.283); octx.fillStyle = '#000'; octx.fill();
   octx.beginPath(); octx.arc(x, y, r, 0, 6.283); octx.fillStyle = '#ffd400'; octx.fill();
+}
+// ---------- the PC's real pointer shape: your own pointer becomes it while over the screen ----------
+function onShape(m) {
+  if (m.id && m.png) {
+    const img = new Image(); img.onload = draw; img.src = 'data:image/png;base64,' + m.png;
+    S.shapes[m.id] = {url: img.src, img, hx: m.hx, hy: m.hy};
+  }
+  S.shape = m.id === 'none' ? 'none' : (m.id && S.shapes[m.id]) || null;
+  applyCursor(); if (!S.overCanvas) draw();
+}
+function applyCursor() {
+  const sh = S.shape;
+  if (!S.control) cv.style.cursor = '';
+  else if (sh === 'none') cv.style.cursor = 'none';
+  else if (sh && sh.img.naturalWidth <= 128 && sh.img.naturalHeight <= 128) cv.style.cursor = `url("${sh.url}") ${sh.hx} ${sh.hy}, default`;
+  else cv.style.cursor = '';
+}
+// ---------- connection readout: latency, direct/relayed, bitrate, dropped frames ----------
+setInterval(() => { if (S.connected) rawSend({t: 'ping', ts: performance.now()}); }, 2000);
+function showNet() {
+  const el = $('net'), h = S.hs || {};
+  if (!S.connected) { el.textContent = ''; return; }
+  const ms = S.ping == null ? null : Math.round(S.ping);
+  const path = h.path === 'direct' ? 'direct' : h.path === 'relayed' ? 'relayed' + (h.relay ? ' (' + h.relay + ')' : '') : '';
+  el.textContent = [ms == null ? '' : ms + ' ms', path].filter(Boolean).join(' \u00b7 ');
+  const drops = (h.dropped || 0) - (S.dropBase || 0);
+  el.className = (h.path === 'relayed' || (ms != null && ms > 120)) ? 'warn' : (ms != null && ms > 250 ? 'bad' : '');
+  if (ms != null && ms > 250) el.className = 'bad';
+  el.title = [
+    ms == null ? 'Latency: measuring...' : `Latency: ${ms} ms round trip`,
+    h.path === 'direct' ? 'Tailscale: direct connection (fastest)'
+      : h.path === 'relayed' ? `Tailscale: relayed via DERP${h.relay ? ' ' + h.relay : ''}. A direct connection is usually faster: see the README's troubleshooting`
+      : 'Tailscale path: unknown',
+    h.kbps ? `Video bitrate: ${(h.kbps / 1000).toFixed(1)} of ${(h.max / 1000).toFixed(1)} Mbit/s (adjusts to the connection)` : '',
+    `Frames skipped to catch up: ${drops}`,
+  ].filter(Boolean).join('\n');
 }
 const draw = drawCursor;
 function fit() {
@@ -2165,7 +2549,7 @@ $('scale').onchange = (e) => { send({t: 'set', scale: parseFloat(e.target.value)
 $('quality').oninput = (e) => { $('qv').textContent = e.target.value; };
 $('quality').onchange = (e) => { send({t: 'set', quality: parseInt(e.target.value)}); cv.focus(); };
 $('monitor').onchange = (e) => { send({t: 'set', monitor: parseInt(e.target.value)}); cv.focus(); };
-function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); if (!on) { releaseAll(); setCapture(false); } }
+function setControl(on) { S.control = on; $('ctl').classList.toggle('on', on); $('ctl').textContent = on ? 'Control' : 'View only'; cv.classList.toggle('view', !on); applyCursor(); if (!on) { releaseAll(); setCapture(false); } }
 $('cap').onclick = () => { setCapture(!S.captured); cv.focus(); };
 // ---- dropdown menus ----
 function closeMenus() { document.querySelectorAll('.ddp.open').forEach((p) => p.classList.remove('open'));

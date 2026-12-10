@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 GITHUB_REPO = "IH4T3StickyK3y5/tailscale-remote-desktop"
 IS_WIN = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -123,7 +123,9 @@ def _node(n: dict, is_self: bool = False) -> dict:
     dns = (n.get("DNSName") or "").rstrip(".")
     return {"name": n.get("HostName") or dns.split(".")[0], "dns": dns, "short": dns.split(".")[0] if dns else "",
             "ip": ips[0] if ips else None, "online": bool(n.get("Online", True)) or is_self,
-            "os": n.get("OS") or "", "self": is_self}
+            "os": n.get("OS") or "", "self": is_self,
+            # CurAddr is set while WireGuard talks to the peer directly; empty = traffic goes via a DERP relay
+            "direct": bool(n.get("CurAddr")), "relay": n.get("Relay") or ""}
 
 
 def tailscale_self(max_age: float = 15.0) -> dict | None:
@@ -136,6 +138,16 @@ def tailscale_peers(max_age: float = 15.0) -> list[dict]:
     if not st:
         return []
     return sorted((_node(p) for p in (st.get("Peer") or {}).values()), key=lambda n: (not n["online"], n["name"].lower()))
+
+
+def tailscale_path(ip: str, max_age: float = 10.0) -> dict:
+    """How traffic to this Tailscale peer flows right now: {'path': 'direct'|'relayed'|None, 'relay': 'lhr'}."""
+    st = tailscale_status(max_age)
+    for p in ((st or {}).get("Peer") or {}).values():
+        if ip in (p.get("TailscaleIPs") or []):
+            n = _node(p)
+            return {"path": "direct" if n["direct"] else "relayed", "relay": n["relay"]}
+    return {"path": None, "relay": ""}
 
 
 def tailscale_lookup_ip(ip: str, max_age: float = 15.0) -> dict | None:

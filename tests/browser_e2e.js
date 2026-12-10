@@ -39,6 +39,26 @@ const check = (c, m) => { if (!c) { console.log('FAIL:', m); process.exitCode = 
   await page.waitForTimeout(1100);
   check((await page.textContent('#stat')).includes('H.264 nvenc'), 'status shows H.264 nvenc: ' + (await page.textContent('#stat')));
 
+  // ---- v1.5: real cursor shape + connection readout ----
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+  server.send(JSON.stringify({ t: 'cshape', id: 'c1', hx: 0, hy: 0, png: PNG }));
+  await page.waitForTimeout(150);
+  check((await page.evaluate(() => document.getElementById('cv').style.cursor)).startsWith('url("data:image/png'), 'the PC\'s pointer shape becomes the local pointer over the screen');
+  server.send(JSON.stringify({ t: 'cshape', id: 'none' }));
+  await page.waitForTimeout(100);
+  check((await page.evaluate(() => document.getElementById('cv').style.cursor)) === 'none', 'a hidden pointer on the PC hides it here');
+  server.send(JSON.stringify({ t: 'cshape', id: 'c1', hx: 0, hy: 0 }));
+  await page.waitForTimeout(100);
+  check((await page.evaluate(() => document.getElementById('cv').style.cursor)).startsWith('url('), 'a shape already sent is reused by id');
+  check(await waitFor(() => inbox.some((m) => m.t === 'ping'), 3000), 'client pings for latency');
+  const ping = inbox.find((m) => m.t === 'ping');
+  server.send(JSON.stringify({ t: 'pong', ts: ping.ts }));
+  server.send(JSON.stringify({ t: 'hstats', kbps: 7200, max: 12000, dropped: 3, rtt: 40, path: 'relayed', relay: 'lhr' }));
+  await page.waitForTimeout(100);
+  const net = await page.evaluate(() => { const e = document.getElementById('net'); return { text: e.textContent, cls: e.className, title: e.title }; });
+  check(/\d+ ms/.test(net.text) && net.text.includes('relayed (lhr)') && net.cls === 'warn', 'connection readout: ' + net.text);
+  check(net.title.includes('7.2 of 12.0 Mbit/s') && net.title.includes('Frames skipped to catch up: 3'), 'readout tooltip has bitrate + skipped frames');
+
   // delta before any keyframe after reconfigure is skipped (needKey) but still acked
   server.send(JSON.stringify({ t: 'vcfg', codec: fx.codec, desc: fx.desc, w: fx.w, h: fx.h, enc: 'h264_nvenc' }));
   const a1 = inbox.filter((m) => m.t === 'ack').length;
