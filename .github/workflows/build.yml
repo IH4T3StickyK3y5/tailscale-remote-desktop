@@ -67,7 +67,7 @@ jobs:
           Get-Content dist\SHA256SUMS.txt
 
       - name: Provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/RemoteDesktop.exe
@@ -83,7 +83,7 @@ jobs:
 
       - name: Keep the files (manual runs)
         if: github.event_name != 'release'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RemoteDesktop-${{ github.sha }}
           path: dist/
